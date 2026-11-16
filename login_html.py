@@ -4243,8 +4243,13 @@ def _docx_set_row_height(row, height_twips):
 # ── 核查记录导出 PDF 合并辅助函数 ──
 
 def _detect_encoding(raw_bytes):
-    """检测字节数组的编码，按常见中文编码顺序尝试。"""
-    for enc in ['utf-8', 'gbk', 'gb2312', 'gb18030', 'big5', 'latin-1']:
+    """检测字节数组的编码，按常见中文编码顺序尝试。
+
+    仪器截断长中文名时会留下非法的半截 GBK 字节，严格解码必然失败；
+    latin-1 对任意字节都"成功"，会把 GBK 中文整体变乱码，故 CJK 全失败时
+    直接用 gbk+replace 兜底（纯 ASCII 内容下 gbk 与 latin-1 结果完全一致）。
+    """
+    for enc in ['utf-8', 'gbk', 'gb2312', 'gb18030', 'big5']:
         try:
             text = raw_bytes.decode(enc)
             return text, enc
