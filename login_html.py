@@ -5246,7 +5246,8 @@ def lims_get_verification_info():
                     if ci < 0: continue
                     sname = group[:ci].strip()
                     cstr = group[ci+1:].strip()
-                    cparts = re.findall(r'([\d.]+)\s*\(([^)]+)\)', cstr)
+                    # ([^)]*) 兼容单位为空的旧数据（如 D-10668 的 "0.000()"，空单位会被 + 拒绝导致 0 个浓度点）
+                    cparts = re.findall(r'([\d.]+)\s*\(([^)]*)\)', cstr)
                     if not cparts:
                         cparts = re.findall(r'([\d.]+)\s*(mg/L|μg/mL|ug/mL|ng/ml|ppm)', cstr)
                     if cparts and not all_unit: all_unit = cparts[0][1]
@@ -5254,7 +5255,7 @@ def lims_get_verification_info():
                     substance_concs_raw[sname] = [cv for cv, cu in cparts]
             elif conc_str:
                 sname = str(rec.get('solutionName', '')).strip()
-                cparts = re.findall(r'([\d.]+)\s*\(([^)]+)\)', conc_str)
+                cparts = re.findall(r'([\d.]+)\s*\(([^)]*)\)', conc_str)
                 if not cparts:
                     cparts = re.findall(r'([\d.]+)\s*(mg/L|μg/mL|ug/mL|ng/ml|ppm)', conc_str)
                 if cparts:
@@ -5262,6 +5263,9 @@ def lims_get_verification_info():
                     substance_concs[sname] = [float(cv) for cv, cu in cparts]
                     substance_concs_raw[sname] = [cv for cv, cu in cparts]
             all_sub_names = list(substance_concs.keys())
+            # 历史数据括号内单位为空（如 "0.000()"）时回退到记录级浓度单位
+            if not all_unit:
+                all_unit = str(rec.get('concentrationUnitName') or '').strip()
 
             # 从detailList提取resultCode
             code_map = {}
