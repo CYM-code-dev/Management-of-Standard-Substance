@@ -146,5 +146,5 @@ python login_html.py
 - `.xls` 和 `.xlsx` 均有部分兼容处理，但建议优先使用 `.xlsx`。
 - LIMS 服务地址当前硬编码在 `login_html.py` 中，如服务地址变化需要修改 `base_url`。
 - 当前 Flask 以 `debug=True` 启动，适合内网开发和日常工具使用；如需部署到生产环境，应关闭 debug 并使用 WSGI 服务。
-- 登录会话会保存为 `session_<用户名>.json`，用于减少重复登录。
+- 登录会话会保存为 `sessions/session_<用户名>.json`，用于减少重复登录。
 

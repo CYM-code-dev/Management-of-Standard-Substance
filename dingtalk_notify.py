@@ -23,6 +23,7 @@ import glob
 import hashlib
 import hmac
 import json
+import os
 import sys
 import threading
 import time
@@ -316,9 +317,10 @@ def _acquire_system(cfg):
             except Exception:
                 continue
 
-    # 2) 磁盘 session 文件（任意账号）
-    for sess_file in glob.glob("session_*.json"):
-        username = sess_file[len("session_"):-len(".json")]
+    # 2) 磁盘 session 文件（任意账号，统一在 login_html.SESSION_DIR 下）
+    sess_dir = getattr(lh, "SESSION_DIR", ".")
+    for sess_file in glob.glob(os.path.join(sess_dir, "session_*.json")):
+        username = os.path.basename(sess_file)[len("session_"):-len(".json")]
         sys_ = RemoteSystem("dt_" + username)
         sys_.current_user = username
         try:

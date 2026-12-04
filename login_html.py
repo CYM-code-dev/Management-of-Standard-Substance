@@ -45,6 +45,16 @@ app.register_blueprint(device_usage_bp)
 # ==================== 配置文件路径 ====================
 CONFIG_FILE = 'config.json'
 MANUAL_UPLOAD_DIR = 'manual_uploads'
+SESSION_DIR = 'sessions'             # 登录会话 json 统一存放目录
+
+def _sess_path(user):
+    return os.path.join(SESSION_DIR, f"session_{user}.json")
+
+# 旧版散落在根目录的 session_*.json 一次性迁入 sessions/
+os.makedirs(SESSION_DIR, exist_ok=True)
+for _f in os.listdir('.'):
+    if _f.startswith('session_') and _f.endswith('.json'):
+        os.replace(_f, os.path.join(SESSION_DIR, _f))
 
 # 导出名称预设迁移锁：防止并发首次访问时多用户同时触发旧格式迁移互相覆盖
 _presets_migration_lock = threading.Lock()
@@ -462,7 +472,7 @@ class RemoteSystem:
             self.current_org_name = org_name
 
     def _save_session(self):
-        sess_file = f"session_{self.current_user}.json"
+        sess_file = _sess_path(self.current_user)
         cookies_list = [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path} for c in self.session.cookies]
         info = {
             "username": self.current_user, "pid": self.current_pid, "real_name": self.current_real_name,
@@ -475,7 +485,7 @@ class RemoteSystem:
 
     def load_session(self):
         if not self.current_user: return False
-        sess_file = f"session_{self.current_user}.json"
+        sess_file = _sess_path(self.current_user)
         if not os.path.exists(sess_file): return False
         try:
             with open(sess_file, 'r', encoding='utf-8') as f:
@@ -519,7 +529,7 @@ class RemoteSystem:
     def logout(self):
         self.stop_keep_alive()
         if self.current_user:
-            sess_file = f"session_{self.current_user}.json"
+            sess_file = _sess_path(self.current_user)
             if os.path.exists(sess_file): os.remove(sess_file)
         self.current_user = self.current_pid = self.current_real_name = None
         self.session.cookies.clear()
@@ -4395,6 +4405,162 @@ def _merge_pdfs(pdf_pages):
     buf.seek(0)
     return buf.read()
 
+
+
+
+
+
+def _append_rf10_11_conc_table(doc, conc_table):
+    """RF10-11 标准溶液浓度表：追加到工作液配制记录 docx 末尾（新起一页）。
+    版式复刻 word_templates/RF10-11 标准溶液浓度表.xls：
+    列固定 C1..C6+母液，行=目标物（名称+源编号两行），浓度串由前端按纸质口径算好传入。"""
+    from docx.shared import Pt, Cm
+    from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
+    from docx.enum.section import WD_SECTION
+
+    unit = conc_table.get('unit') or 'mg/L'
+    rows = conc_table.get('rows') or []
+    sz = 21  # 宋体五号（10.5pt，half-points）
+
+    # 列不固定 C1..C6：按行内实际出现的级别自动增减（C1..C{max}），无级别时退回 6 列
+    levels = [int(m.group(1)) for r in rows for k in (r.get('cells') or {})
+              for m in [re.fullmatch(r'C(\d+)', str(k))] if m]
+    n_lvl = max(levels, default=6)
+
+    # 新节=新页：断开页眉链接，整段克隆模板页眉（公司名/英文行格式与 RF10-10 页完全一致），
+    # 仅把表单号 RT/RF10-10/8-1 替换为 RT/RF10-11/8-0。页脚保持链接继承「第x页共x页」。
+    from copy import deepcopy as _deepcopy
+    sec = doc.add_section(WD_SECTION.NEW_PAGE)
+    sec.header.is_linked_to_previous = False
+    new_hdr = sec.header._element
+    prev_hdr = doc.sections[0].header._element
+    for child in list(new_hdr):
+        if child.tag == _docx_qn('w:p'):
+            new_hdr.remove(child)
+    for child in prev_hdr:
+        if child.tag in (_docx_qn('w:p'), _docx_qn('w:tbl')):
+            new_hdr.append(_deepcopy(child))
+    # 模板里表单号可能被 Word 拆成多个 run（如 'RT/RF'+'10-10'+'/8-1'），需跨 run 最小 span 替换
+    def _replace_split_text(p_el, old, new):
+        ts = [t for t in p_el.iter(_docx_qn('w:t'))]
+        n = len(ts)
+        j0 = None
+        acc = ''
+        for j in range(n):
+            acc += (ts[j].text or '')
+            if old in acc:
+                j0 = j
+                break
+        if j0 is None:
+            return
+        # 从 j0 向左找第一个（即最大的）起点 i*，使 ts[i*..j0] 拼接后包含 old
+        i_star = None
+        for i in range(j0, -1, -1):
+            if old in ''.join((ts[k].text or '') for k in range(i, j0 + 1)):
+                i_star = i
+                break
+        if i_star is None:
+            return
+        seg = ''.join((ts[k].text or '') for k in range(i_star, j0 + 1))
+        ts[i_star].text = seg.replace(old, new)
+        if seg != seg.strip():
+            ts[i_star].set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+        for k in range(i_star + 1, j0 + 1):
+            ts[k].text = ''
+
+    for p_el in new_hdr.iter(_docx_qn('w:p')):
+        _replace_split_text(p_el, 'RT/RF10-10/8-1', 'RT/RF10-11/8-0')
+
+    p = doc.add_paragraph()
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r = p.add_run('标准溶液浓度表')
+    r.font.size = Pt(10.5)   # 五号，不加粗
+
+    tbl = doc.add_table(rows=1 + len(rows), cols=1 + n_lvl)
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    # RF10-10 模板未定义 'Table Grid' 样式，边框直接写 tblBorders
+    borders = _docx_OxmlElement('w:tblBorders')
+    for edge in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
+        e = _docx_OxmlElement(f'w:{edge}')
+        e.set(_docx_qn('w:val'), 'single')
+        e.set(_docx_qn('w:sz'), '4')
+        e.set(_docx_qn('w:color'), 'auto')
+        borders.append(e)
+    tbl._tbl.tblPr.append(borders)
+    hdr = tbl.rows[0]
+    # 首列表头：左上-右下对角线，浓度值右上、目标物左下（复刻纸质表格斜线表头）
+    hdr_c0 = hdr.cells[0]._tc
+    _docx_clear_tc(hdr_c0)
+    for _t, _align in (('浓度值', 'right'), ('目标物', 'left')):
+        _p = _docx_make_para(_t, center=False, sz=sz)
+        _pPr = _p.find(_docx_qn('w:pPr'))
+        _jc = _pPr.find(_docx_qn('w:jc'))
+        if _jc is None:
+            _jc = _docx_OxmlElement('w:jc')
+            _pPr.append(_jc)
+        _jc.set(_docx_qn('w:val'), _align)
+        hdr_c0.append(_p)
+    _tcPr = hdr_c0.find(_docx_qn('w:tcPr'))
+    if _tcPr is None:
+        _tcPr = _docx_OxmlElement('w:tcPr')
+        hdr_c0.insert(0, _tcPr)
+    _tcB = _docx_OxmlElement('w:tcBorders')
+    _diag = _docx_OxmlElement('w:tl2br')
+    _diag.set(_docx_qn('w:val'), 'single')
+    _diag.set(_docx_qn('w:sz'), '4')
+    _diag.set(_docx_qn('w:color'), 'auto')
+    _tcB.append(_diag)
+    _tcPr.append(_tcB)
+    for j in range(n_lvl):
+        _docx_set_tc_multi_lines(hdr.cells[1 + j]._tc, [f'C{j + 1}', f'({unit})'], sz=sz)
+    for i, row in enumerate(rows):
+        cells = tbl.rows[1 + i].cells
+        # 第一列只保留目标物名称，左对齐（其余列居中）；母液列已按需求删除
+        _docx_set_tc_text(cells[0]._tc, row.get('name', ''), center=False, sz=sz)
+        row_cells = row.get('cells') or {}
+        for j in range(n_lvl):
+            _docx_set_tc_text(cells[1 + j]._tc, row_cells.get(f'C{j + 1}', ''), sz=sz)
+    # 数据列宽随级别数自适应（6 级时≈1.54cm，与原版式一致；页宽装不下时压缩）
+    _cw = min(1.54, 9.3 / n_lvl)
+    for trow in tbl.rows:
+        trow.cells[0].width = Cm(4.6)
+        for c in list(trow.cells)[1:]:
+            c.width = Cm(_cw)
+
+    doc.add_paragraph()
+    foot = doc.add_paragraph('配制/日期：                         校核/日期：')
+    foot.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+    # 本节（标题+落款）run 统一宋体；表格内 Latin 用 Times New Roman 小五(9pt)。
+    # 页眉是克隆的模板页眉，不覆盖字体，保持与 RF10-10 页完全一致。
+    def _rfonts_song(r_el, latin='宋体'):
+        rPr = r_el.find(_docx_qn('w:rPr'))
+        if rPr is None:
+            rPr = _docx_OxmlElement('w:rPr')
+            r_el.insert(0, rPr)
+        fonts = rPr.find(_docx_qn('w:rFonts'))
+        if fonts is None:
+            fonts = _docx_OxmlElement('w:rFonts')
+            rPr.insert(0, fonts)
+        fonts.set(_docx_qn('w:ascii'), latin)
+        fonts.set(_docx_qn('w:hAnsi'), latin)
+        fonts.set(_docx_qn('w:eastAsia'), '宋体')
+
+    for el in (p._p, foot._p):
+        for r in el.iter(_docx_qn('w:r')):
+            _rfonts_song(r)
+    for r in tbl._tbl.iter(_docx_qn('w:r')):   # 表格：中文宋体+数字/字母 Times New Roman，小五
+        _rfonts_song(r, latin='Times New Roman')
+        rPr = r.find(_docx_qn('w:rPr'))
+        for tag in ('w:sz', 'w:szCs'):
+            e = rPr.find(_docx_qn(tag))
+            if e is None:
+                e = _docx_OxmlElement(tag)
+                rPr.append(e)
+            e.set(_docx_qn('w:val'), '18')
+
+
 @app.route('/api/lims/export_bbcd_docx', methods=['POST'])
 def lims_export_bbcd_docx():
     if not session.get('logged_in'):
@@ -4456,6 +4622,14 @@ def lims_export_bbcd_docx():
                 return candidate
         return ''
 
+    def _circled(i):
+        """带圈数字序号：1-20 → ①..⑳，21-35 → ㉑..㉟，超出退化为 (n)"""
+        if 1 <= i <= 20:
+            return chr(0x2460 + i - 1)
+        if 21 <= i <= 35:
+            return chr(0x3251 + i - 21)
+        return f'({i})'
+
     if len(doc.paragraphs) > 1:
         runs = doc.paragraphs[1].runs
 
@@ -4473,7 +4647,7 @@ def lims_export_bbcd_docx():
 
     table = doc.tables[0]
 
-    def _fill_tc1(tc, text):
+    def _fill_tc1(tc, text, align='center'):
         el = tc._tc if hasattr(tc, '_tc') else tc
         for p in el.findall(qn('w:p')):
             el.remove(p)
@@ -4482,7 +4656,7 @@ def lims_export_bbcd_docx():
             p_el = OxmlElement('w:p')
             pPr = OxmlElement('w:pPr')
             jc = OxmlElement('w:jc')
-            jc.set(qn('w:val'), 'center')
+            jc.set(qn('w:val'), align)
             pPr.append(jc)
             p_el.append(pPr)
             r_el = OxmlElement('w:r')
@@ -4536,9 +4710,12 @@ def lims_export_bbcd_docx():
         nm = (item.get('originalName', '') or '').strip()
         if nm and nm not in source_names:
             source_names.append(nm)
+    # 名称/编号 >5 个时给每项加带圈序号 ①②③…（等于 5 不加）
+    if len(source_names) > 5:
+        source_names = [f'{_circled(i + 1)}{nm}' for i, nm in enumerate(source_names)]
     header_name = '；\n'.join(source_names) + '；' if len(source_names) > 1 else (source_names[0] if source_names else solution_name)
 
-    _fill_tc1(table.rows[1]._tr.findall(qn('w:tc'))[1], header_name)
+    _fill_tc1(table.rows[1]._tr.findall(qn('w:tc'))[1], header_name, align='left')
 
     # Header code (extract from originalNo: "order\ncode" → last part)
     source_codes = []
@@ -4547,8 +4724,13 @@ def lims_export_bbcd_docx():
         code = parts[-1].strip() if parts else ''
         if code and code not in source_codes:
             source_codes.append(code)
+    if len(source_codes) > 5:
+        source_codes = [f'{_circled(i + 1)}{code}' for i, code in enumerate(source_codes)]
     header_code = '；\n'.join(source_codes) + '；' if source_codes else ''
-    _fill_tc1(table.rows[1]._tr.findall(qn('w:tc'))[3], header_code)
+    # 编号里嵌入的浓度单位不显示（单位已在「母体标液(mg/L)」列表头体现）：
+    # CK-CN-2026163-3035.865mg/L-20260928 → CK-CN-2026163-3035.865-20260928
+    header_code = re.sub(r'mg/L|μg/mL', '', header_code)
+    _fill_tc1(table.rows[1]._tr.findall(qn('w:tc'))[3], header_code, align='left')
 
     conc_unit = detail_list[0].get('configurationUnit', '') if detail_list else ''
     qty_unit = detail_list[0].get('receivedUint', 'mL') if detail_list else 'mL'
@@ -4563,10 +4745,8 @@ def lims_export_bbcd_docx():
     if len(top_items) <= 1:
         cv = _parse_conc_val(top_items[0].get('originalConcentration', '')) if top_items else ''
         _fill_tc1(tc5, cv)
-        show_source_names = False
     else:
         _fill_tc1(tc5, '见下表')
-        show_source_names = True
 
     r3_tcs = table.rows[3]._tr.findall(qn('w:tc'))
     if use_uv:
@@ -4645,6 +4825,32 @@ def lims_export_bbcd_docx():
     first_dil_rows = sum(1 for rv in row_values if rv['dilutionIdx'] == 0)
     is_multi_source = is_working and first_dil_rows > 1
 
+    # 逐级稀释行（纸质口径，仅多源）：基码含 C 级别区段（如 -C1-C2-…-C6-）或日化区间 [C1-C{点数}] 时，
+    # 级别 = C(点数-dilutionIdx)（母液行→C{点数}、点1→C{点数-1}…点N→C1，与自编号区间一致）。
+    # 母体标液列显示上一级别名，浓度列显示本级别名，编号按本级别替换级别区段（点1→…-C{点数-1}-日期）。
+    # 单源（单标）不做 C 级别替换：浓度/母液列保留数值，编号由前端把区间段换成实际浓度。
+    # 仅在日化实验室、非 UV 模板启用；级别超界或基码无 C 区段保持原值。
+    if is_working and is_multi_source and not use_uv and '日化实验室' in (session.get('org_name') or ''):
+        _seg = re.search(r'\[C1-C\d+\]', solution_code or '')
+        _m = _seg or re.search(r'C\d(?:-C\d)+', solution_code or '')
+        if _m:
+            _n = max((rv['dilutionIdx'] or 0) for rv in row_values) + 1   # 稀释点数
+            for rv in row_values:
+                di = rv['dilutionIdx'] or 0
+                if 1 <= _n - di <= 6:
+                    lvl = f'C{_n - di}'
+                    base = rv['result_code'] or solution_code
+                    if di:   # 稀释行：母体标液列=上一级别、浓度列=本级别
+                        rv['conc_val'] = f'C{_n - di + 1}'
+                        rv['result_conc'] = lvl
+                    rv['result_code'] = re.sub(r'\[C1-C\d+\]|C\d(?:-C\d)+', lvl, base, count=1)
+
+    # 母体标液列带圈序号（与标准品行序号对应，条目数 >5 才加；逐级稀释行 C6/C5… 不加）
+    _item_rows = [rv for rv in row_values if not (is_working and rv['dilutionIdx'] > 0)]
+    if len(_item_rows) > 5:
+        for _k, _rv in enumerate(_item_rows):
+            _rv['conc_val'] = f'{_circled(_k + 1)}{_rv["conc_val"]}'
+
     # Column mapping depends on template
     if use_uv:
         # RF10-12: TC[0]=母体标液, TC[1]=取量, TC[2]=溶剂, TC[3]=稀释至,
@@ -4692,22 +4898,8 @@ def lims_export_bbcd_docx():
         if len(tcs) < n_data_tcs:
             continue
 
-        # 母体标液
-        if is_merged and row_values[i]['dilutionIdx'] < 0:
-            if show_source_names:
-                _set_tc_two_lines(tcs[0], row_values[i]['name'], row_values[i]['conc_val'])
-            else:
-                _set_tc_text(tcs[0], row_values[i]['conc_val'])
-        elif is_working:
-            if is_multi_source and row_values[i]['dilutionIdx'] == 0:
-                _set_tc_two_lines(tcs[0], row_values[i]['name'], row_values[i]['conc_val'])
-            else:
-                _set_tc_text(tcs[0], row_values[i]['conc_val'])
-        else:
-            if show_source_names:
-                _set_tc_two_lines(tcs[0], row_values[i]['name'], row_values[i]['conc_val'])
-            else:
-                _set_tc_text(tcs[0], row_values[i]['conc_val'])
+        # 母体标液：只显示浓度值（>5 项时带圈序号与标准品行对应），名称一律不显示
+        _set_tc_text(tcs[0], row_values[i]['conc_val'])
 
         # 取量
         _set_tc_text(tcs[1], row_values[i]['qty'])
@@ -4740,6 +4932,14 @@ def lims_export_bbcd_docx():
                 _set_tc_text(tcs[tc_idx], val)
 
     buf = io.BytesIO()
+    # 日化实验室导出工作液配制记录时，追加 RF10-11 标准溶液浓度表一页（UV 校准曲线模板除外；单源不追加）
+    conc_table = p.get('conc_table') or {}
+    if is_multi_source and (not use_uv) and conc_table.get('rows') and '日化实验室' in (session.get('org_name') or ''):
+        system = get_system()
+        if system.current_user != session.get('username', ''):
+            system.current_user = session.get('username', '')
+            system.load_session()
+        _append_rf10_11_conc_table(doc, conc_table)
     doc.save(buf)
     buf.seek(0)
     from flask import send_file

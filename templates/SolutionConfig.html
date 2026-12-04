@@ -1889,6 +1889,7 @@
     async function openSolutionConfigModal(preName) {
         const resp = await fetch('/api/status');
         const st = await resp.json();
+        window._orgName = st.org_name || '';   // 登录人部门（日化实验室编号区间等按部门区分）
         if (!st.logged_in) { window.location.href = '/login'; return; }
         // 重置弹窗
         solCurrentItem = null;
@@ -3153,7 +3154,9 @@
 
             const minConc = Math.min(...pointAvgs);
             const maxConc = Math.max(...pointAvgs);
-            const concRange = `${bbcdFmtConc(minConc)}-${bbcdFmtConc(maxConc)}`;
+            // 日化实验室：区间 [C1-C点数]（最低点C1~最高点C{点数}），其余部门保持数值区间
+            const concRange = (window._orgName || '').includes('日化实验室')
+                ? `C1-C${count2}` : `${bbcdFmtConc(minConc)}-${bbcdFmtConc(maxConc)}`;
             const sourceCount = bbcdGetEffectiveSourceCount(uniqueSources);
             const customTypeEl = document.getElementById('bbcdCustomType');
             const customType = customTypeEl?.value.trim() || '';
@@ -3171,7 +3174,10 @@
                 return;
             }
 
-            const sc = (uniqueSources[0].solutionCode || '').replace(/-[\d.\[\]]+?-\d{8}$/, '');
+            // 源码去尾部：先去日期，再去最后一段级别/浓度（C6、C1-C2-C3、[C1-C6]、100.00 均可）
+            const sc = (uniqueSources[0].solutionCode || '')
+                .replace(/-\d{8}\s*$/, '')
+                .replace(/-\s*(?:C\d(?:-C\d)*|\[[^\]]*\]|[\d.]+)\s*$/, '');
             codeEl.value = `${sc}-[${concRange}]-${today}${matrixVal ? '-' + matrixVal : ''}`;
             codeEl.classList.remove('bbcd-code-confirm');
         } else {
@@ -3190,7 +3196,9 @@
 
             const minAvg = Math.min(...avgConcs);
             const maxAvg = Math.max(...avgConcs);
-            const concRange = `${bbcdFmtConc(minAvg)}-${bbcdFmtConc(maxAvg)}`;
+            // 日化实验室：区间 [C1-C点数]，其余部门保持数值区间
+            const concRange = (window._orgName || '').includes('日化实验室')
+                ? `C1-C${count}` : `${bbcdFmtConc(minAvg)}-${bbcdFmtConc(maxAvg)}`;
 
             const codes = uniqueSources.map(s => s.solutionCode).filter(Boolean);
             const prefix = codes.length ? bbcdDominantPrefix(codes) : 'CK-CG';
@@ -3444,11 +3452,12 @@
         const solType = document.getElementById('bbcdSolType').value;
         const isWorkingSolution = (solType === 'SOLUTION_TYPE_D');
 
-        // 工作液有效期：默认30天，偶氮/AZO为1天
+        // 工作液有效期：日化实验室默认3天；其余默认30天，偶氮/AZO为1天
         if (isWorkingSolution) {
             const solName = items.map(it => (it.solutionName || '') + (it.name || '')).join(' ').toUpperCase();
             let days = 30;
-            if (solName.includes('偶氮') || solName.includes('AZO')) days = 1;
+            if ((window._orgName || '').includes('日化实验室')) days = 3;
+            else if (solName.includes('偶氮') || solName.includes('AZO')) days = 1;
             const validityDate = new Date(today);
             validityDate.setDate(validityDate.getDate() + days);
             document.getElementById('bbcdValidityDate').value = validityDate.toISOString().slice(0,10);
@@ -3806,10 +3815,11 @@
         document.getElementById('bbcdModalTitleText').textContent = '工作液配置参数';
         document.getElementById('bbcdSolTypeLabel').textContent = '工作液';
 
-        // 有效期：默认 30 天，偶氮/AZO 为 1 天（与 bbcdOpenConfig D 分支一致）
+        // 有效期：日化实验室默认 3 天；其余默认 30 天，偶氮/AZO 为 1 天（与 bbcdOpenConfig D 分支一致）
         let days = 30;
         const solName = dItems.map(it => it.solutionName).join(' ').toUpperCase();
-        if (solName.includes('偶氮') || solName.includes('AZO')) days = 1;
+        if ((window._orgName || '').includes('日化实验室')) days = 3;
+        else if (solName.includes('偶氮') || solName.includes('AZO')) days = 1;
         const vd = new Date(today); vd.setDate(vd.getDate() + days);
         document.getElementById('bbcdValidityDate').value = vd.toISOString().slice(0, 10);
 
@@ -4281,7 +4291,9 @@
             if (rows.length === 1) {
                 const concVal = (rows[0].originalConcentration || '').trim();
                 const concUnit = (rows[0].originalUnit || '').trim();
-                const concStr = concVal && concUnit ? concVal + '(' + concUnit + ')' : concVal;
+                // originalConcentration 已含"(单位)"时先掐掉再追加，避免双括号致 bbcdParseConc 全匹配失败（丢单位/丢数值）
+                const concBase = concVal.replace(/\s*\([^)]*\)\s*$/, '');
+                const concStr = concVal && concUnit ? concBase + '(' + concUnit + ')' : concVal;
                 return [{
                     id: rows[0].originalId,
                     configureOrder: order,
@@ -4905,6 +4917,7 @@
 
         let days;
         if (hasShortLifeCas) days = 14;
+        else if (isWorkingSolution && (window._orgName || '').includes('日化实验室')) days = 3;
         else if (solName.includes('偶氮') || solName.includes('AZO')) days = 1;
         else if (isWorkingSolution) days = 30;
         else if (minConc != null && minConc > 1000) days = 365;
@@ -5507,6 +5520,40 @@
         };
     }
 
+    // RF10-11 浓度表数据：行=源组分（多组分源逐组分展开），列固定 C1..C6+母液。
+    // 母液列=源浓度；稀释点 i → C(点数-i)（i=0 混合母液→C{点数}，倒序、C1 最低，与自编号 [C1-C{点数}] 一致）。
+    // 逐级(isGradual)浓度链=前点结果×(取量/定容)，非逐级=源浓度×(取量/定容)，全精度连乘、显示时统一修约，
+    // 系数取数口径与导出 payload 一致（串行多源 i>0 共用第1组取量）。稀释点超出 C1..C6 列不进表。
+    function bbcdBuildConcTable(sourceGroups, count, isGradual, chainConcs, isMultiSource) {
+        const rows = [];
+        sourceGroups.forEach(grp => {
+            grp.rows.forEach(tr => {
+                const src = tr._src;
+                const entry = {
+                    name: src.componentName || src.solutionName || '',
+                    srcId: src.id || '',           // 源记录 LIMS id：后端据此溯源上一级浓度填母液列
+                    srcOrder: src.configureOrder || '',
+                    mother: (Number.isFinite(src.concValue) && src.concValue > 0) ? bbcdFmtConc(src.concValue) : '',
+                    cells: {},
+                };
+                let prev = null;
+                for (let i = 0; i < count && i <= 11; i++) {
+                    if (chainConcs[i] === null) continue;
+                    const firstTr = (i > 0 && isMultiSource) ? sourceGroups[0].rows[0] : grp.rows[0];
+                    const vol = parseFloat(document.querySelector(`.bbcd-dilution-vol[data-idx="${i}"]`)?.value);
+                    const qty = parseFloat(firstTr.querySelector(`.bbcd-d-qty[data-dilution="${i}"]`)?.value);
+                    const f = (Number.isFinite(vol) && vol > 0 && Number.isFinite(qty) && qty > 0) ? qty / vol : null;
+                    const base = (i > 0 && isGradual) ? prev : src.concValue;
+                    const v = (f !== null && Number.isFinite(base) && base > 0) ? base * f : null;
+                    prev = v;
+                    if (v !== null) entry.cells['C' + (count - i)] = bbcdFmtConc(v);
+                }
+                rows.push(entry);
+            });
+        });
+        return rows;
+    }
+
     function bbcdBuildWorkingSolutionExportPayload() {
         const rows = [...document.querySelectorAll('#bbcdConfigTable tbody tr')].filter(tr => tr._src);
         const count = window.bbcdCurrentDilutionCount || 1;
@@ -5552,16 +5599,21 @@
             }
 
             // Serial chain: point N's source conc = point N-1's result
+            // 逐级时优先取上一级实际结果浓度（含手改/详情保存值）：源信息缺失(concValue=NaN)时也能正常显示
             let srcConcForDisplay;
-            if (isGradual && i > 0 && chainConcs[i - 1] !== null) {
-                srcConcForDisplay = chainConcs[i - 1];
+            if (isGradual && i > 0) {
+                const _prevMean = bbcdGetPointMeanConc(i - 1);
+                srcConcForDisplay = (_prevMean !== null && isFinite(_prevMean)) ? _prevMean
+                    : (chainConcs[i - 1] !== null ? chainConcs[i - 1] : bbcdGrpMeanConc(sourceGroups[0]));
             } else {
                 srcConcForDisplay = isMultiSource ? overallMeanSrcConc : bbcdGrpMeanConc(sourceGroups[0]);
             }
+            if (!isFinite(srcConcForDisplay)) srcConcForDisplay = null;
 
             // Per-row code: replace range [x-y] with specific concentration
+            // 单源（单标）时 [C1-Cn] 级别区间也换成实际浓度；多源保持原样（后端按级别替换）
             const concStr = bbcdFmtConc(resultConc);
-            const rowCode = baseCode.replace(/\[[\d.\-]+\]/, concStr);
+            const rowCode = baseCode.replace(isMultiSource ? /\[[\d.\-]+\]/ : /\[[\d.\-]+\]|\[C\d+(?:-C\d+)+\]/, concStr);
 
             if (i > 0 && isMultiSource) {
                 // Serial chain point for multi-source: ONE row per dilution point
@@ -5573,10 +5625,11 @@
                 const qty = bbcdRoundQty(parseFloat(_rawQty), _useDec);
                 if (qty === volume) continue; // skip: 取量=定容, no actual dilution
                 const srcCodeConc = i > 0 ? '' : extractConcFromCode(firstSrc.solutionCode);
+                const _origConcD = srcConcForDisplay !== null ? `${bbcdFmtConc(srcConcForDisplay)}(${firstSrc.concUnit})` : '';
                 detailList.push({
                     dilutionIdx: i,
                     originalName: '',
-                    originalConcentration: srcConcForDisplay ? `${bbcdFmtConc(srcConcForDisplay)}(${firstSrc.concUnit})` : '',
+                    originalConcentration: _origConcD,
                     receivedQuantity: bbcdFmtQty(qty, _useDec),
                     medium, volume: volStr,
                     configurationConcentration: concStr,
@@ -5596,6 +5649,18 @@
                     const qty = bbcdRoundQty(parseFloat(_rawQty2), _useDec2);
                     if (qty === volume) return; // skip: 取量=定容, no actual dilution
 
+                    // 各组自身结果浓度（多源不共用点位均值，如 628.01）：手改/详情保存值优先，
+                    // 否则 组均值×本组取量/定容；逐级 i>0 保持链式 resultConc（单源走此分支，公式不同）
+                    let ownConc = resultConc;
+                    if (!(isGradual && i > 0)) {
+                        const _cEl = firstTr.querySelector(`.bbcd-d-conc[data-dilution="${i}"]`);
+                        const _cEd = (_cEl && _cEl._userEdited) ? parseFloat(_cEl.value) : NaN;
+                        const _calc = bbcdGrpMeanConc(grp) * qty / volume;
+                        ownConc = isFinite(_cEd) ? _cEd : (isFinite(_calc) ? _calc : resultConc);
+                    }
+                    const grpConcStr = bbcdFmtConc(bbcdRoundConc(ownConc));
+                    const grpRowCode = baseCode.replace(isMultiSource ? /\[[\d.\-]+\]/ : /\[[\d.\-]+\]|\[C\d+(?:-C\d+)+\]/, grpConcStr);
+
                     if (grp.isMulti) {
                         const origConc = i === 0
                             ? bbcdFmtConc(bbcdGrpMeanConc(grp))
@@ -5606,25 +5671,26 @@
                             originalConcentration: origConc ? `${origConc}(${firstSrc.concUnit})` : '',
                             receivedQuantity: bbcdFmtQty(qty, _useDec2),
                             medium, volume: volStr,
-                            configurationConcentration: concStr,
+                            configurationConcentration: grpConcStr,
                             configurationUnit: firstSrc.concUnit,
                             originalNo: firstSrc.solutionCode ? `${firstSrc.configureOrder}\n${firstSrc.solutionCode}` : firstSrc.configureOrder,
-                            resultCode: rowCode,
+                            resultCode: grpRowCode,
                         });
                     } else {
                         // 源浓度优先取 concValue（标准品 A 的浓度不嵌在编号里，extractConcFromCode 抠不到）
                         const _srcConcVal = (isFinite(firstSrc.concValue) && firstSrc.concValue > 0) ? bbcdFmtConc(firstSrc.concValue) : '';
-                        const origConc = i === 0 ? (_srcConcVal || extractConcFromCode(firstSrc.solutionCode)) : bbcdFmtConc(srcConcForDisplay);
+                        const origConc = i === 0 ? (_srcConcVal || extractConcFromCode(firstSrc.solutionCode))
+                            : (srcConcForDisplay !== null ? bbcdFmtConc(srcConcForDisplay) : '');
                         detailList.push({
                             dilutionIdx: i,
                             originalName: firstSrc.solutionName,
                             originalConcentration: origConc ? `${origConc}(${firstSrc.concUnit})` : '',
                             receivedQuantity: bbcdFmtQty(qty, _useDec2),
                             medium, volume: volStr,
-                            configurationConcentration: concStr,
+                            configurationConcentration: grpConcStr,
                             configurationUnit: firstSrc.concUnit,
                             originalNo: firstSrc.solutionCode ? `${firstSrc.configureOrder}\n${firstSrc.solutionCode}` : firstSrc.configureOrder,
-                            resultCode: rowCode,
+                            resultCode: grpRowCode,
                         });
                     }
                 });
@@ -5644,6 +5710,10 @@
             is_multi_source:   isMultiSource,
             use_uv_template:   document.getElementById('bbcdUVMode')?.checked || false,
             detail_list:       detailList,
+            conc_table: {      // RF10-11 浓度表数据，后端仅在登录部门为日化实验室时渲染追加页
+                unit: sourceGroups[0]?.rows[0]?._src?.concUnit || '',
+                rows: bbcdBuildConcTable(sourceGroups, count, isGradual, chainConcs, isMultiSource),
+            },
         };
     }
 
@@ -9899,6 +9969,7 @@
             let creatorName = '';
             try {
                 const sr = await fetch('/api/status'); const sd = await sr.json();
+                window._orgName = sd.org_name || '';
                 creatorName = (sd.display_name || sd.username || '').trim();
             } catch(e) {}
 
@@ -9983,18 +10054,17 @@
             const validityDate = document.getElementById('bbcdValidityDate').value;
             const storageCondition = document.getElementById('bbcdStorage').value;
             const medium = document.getElementById('bbcdMedium')?.value.trim() || document.getElementById('bbcdMediumD')?.value.trim() || '';
-            // 优先从已保存记录获取配置人
+            // 优先从已保存记录获取配置人；部门缓存无条件刷新（标签编号级别替换依赖）
             let creatorName = '';
             if (window.bbcdViewDetailMode && window.bbcdViewDetailRecord) {
                 creatorName = (window.bbcdViewDetailRecord.creatorName || window.bbcdViewDetailRecord.configuratorName || '').trim();
             }
-            if (!creatorName) {
-                try {
-                    const sr = await fetch('/api/status');
-                    const sd = await sr.json();
-                    creatorName = (sd.display_name || sd.username || '').trim();
-                } catch(e) {}
-            }
+            try {
+                const sr = await fetch('/api/status');
+                const sd = await sr.json();
+                window._orgName = sd.org_name || '';
+                if (!creatorName) creatorName = (sd.display_name || sd.username || '').trim();
+            } catch(e) {}
 
             if (!solutionName || !solutionCode) {
                 alert('请先填写溶液名称和编号');
@@ -10013,13 +10083,18 @@
                 const mxMatch = solutionCode.match(/-\d{8}-(.+)$/);
                 const mx = mxMatch ? mxMatch[1] : '';
                 const baseCode = solutionCode.replace(/-\[[^\]]+\]-\d{8}(?:-.+)?$/, '');
+                const isMultiWs = bbcdComputeWorkingSolutionChain(false).isMultiSource;
 
                 for (let i = 0; i < count; i++) {
                     const avg = bbcdGetPointMeanConc(i);
                     if (avg === null) continue;
                     const concStr = bbcdFmtConc(bbcdRoundConc(avg));
+                    // 日化实验室多源：编号浓度段用级别 C{点数-序号}（C1 最低）；单源（单标）用实际浓度；浓度字段仍为数值
+                    const lvl = count - i;
+                    const codeSeg = ((window._orgName || '').includes('日化实验室') && isMultiWs && lvl >= 1 && lvl <= 6)
+                        ? `C${lvl}` : concStr;
 
-                    const labelCode = `${baseCode}-${concStr}-${today}${mx ? '-' + mx : ''}`;
+                    const labelCode = `${baseCode}-${codeSeg}-${today}${mx ? '-' + mx : ''}`;
                     const firstUnit = rows[0]._src?.concUnit || 'μg/mL';
                     const concentration = `${concStr}${firstUnit}`;
 
@@ -10173,13 +10248,27 @@
                 const dilutionFields = ['dilutionOne','dilutionTwo','dilutionThree','dilutionFour',
                     'dilutionFive','dilutionSix','dilutionSeven','dilutionEight',
                     'dilutionNine','dilutionTen','dilutionEleven','dilutionTwelve'];
+                const dilutionAvgs = [];
                 for (const field of dilutionFields) {
                     const concs = detailList.map(d => parseFloat(d[field])).filter(v => isFinite(v) && v > 0);
                     if (concs.length === 0) continue;
-                    const avg = concs.reduce((a, b) => a + b, 0) / concs.length;
+                    dilutionAvgs.push(concs.reduce((a, b) => a + b, 0) / concs.length);
+                }
+                const ptCount = dilutionAvgs.length;
+                // 日化实验室（记录来源部门/登录部门）多源：编号浓度段用级别 C{点数-序号}（C1 最低）；单源（单标）用实际浓度
+                // 多源判定：取体积行 groupName="xxx移取体积"（单源="移取体积"），与详情回填 classify 同口径
+                const isRiHuaRec = ((rec.originName || '') + (window._orgName || '')).includes('日化实验室');
+                const isMultiRec = detailList.some(d => {
+                    const g = String(d.groupName || '').trim();
+                    return g.endsWith('移取体积') && g !== '移取体积';
+                });
+                for (let pi = 0; pi < ptCount; pi++) {
+                    const avg = dilutionAvgs[pi];
                     const concStr = bbcdFmtConc(avg);
                     const unit = detailList[0]?.groupUnit || 'μg/mL';
-                    const labelCode = `${baseCode}-${concStr}-${today}${mx ? '-' + mx : ''}`;
+                    const lvl = ptCount - pi;
+                    const codeSeg = (isRiHuaRec && isMultiRec && lvl >= 1 && lvl <= 6) ? `C${lvl}` : concStr;
+                    const labelCode = `${baseCode}-${codeSeg}-${today}${mx ? '-' + mx : ''}`;
                     const concentration = `${concStr}${unit}`;
 
                     const printResp = await fetch('/api/lims/print_label', {
