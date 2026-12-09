@@ -3418,9 +3418,11 @@ def lims_delete_receive():
         return jsonify({"success": False, "message": "无法获取用户PID，请重新登录"}), 401
     try:
         # 领用记录删除支持三种入参：ids(领用id) / source_ids(源溶液id，按viewConsumableReceive查领用) / consumable_ids(耗材id)
+        # purpose：与 consumable_ids 配套，按领用的 purpose(=配制单编号)过滤，只删本配制单名下的领用
         consumable_ids = p.get('consumable_ids')
         receive_ids = p.get('ids')
         source_ids = p.get('source_ids')
+        purpose = str(p.get('purpose') or '').strip()
         receive_id_list = []
         if consumable_ids and not receive_ids:
             if not isinstance(consumable_ids, list):
@@ -3441,9 +3443,12 @@ def lims_delete_receive():
                     found = []
                     for rec in (data.get('resultData') or []):
                         rid = rec.get('id')
-                        if rid:
-                            found.append(str(rid))
-                            found_ids.append(str(rid))
+                        if not rid:
+                            continue
+                        if purpose and str(rec.get('purpose') or '').strip() != purpose:
+                            continue  # purpose 过滤：该耗材名下其他配制单的领用不动
+                        found.append(str(rid))
+                        found_ids.append(str(rid))
                     print(f"[deleteReceive] consumableReceive/record/{cid} → found {len(found)} receive(s): {found}")
                 else:
                     print(f"[deleteReceive] consumableReceive/record/{cid} failed status={resp.status_code}")
@@ -3482,7 +3487,8 @@ def lims_delete_receive():
         # consumable_ids 模式：领用是通过 consumableReceive 创建的，走 consumableReceive 删
         # source_ids 模式：领用是通过溶液配置创建的，走 delReceiveId 删
         # _use_consumable_endpoint：前端明确要求走 consumableReceive 直接删（已持有领用ID）
-        use_consumable_endpoint = bool(consumable_ids and not source_ids) or bool(p.get('_use_consumable_endpoint'))
+        # 带 purpose 时领用是 LIMS 配置时自动创建的配置型领用，必须走 delReceiveId（consumable 端点校验拒绝）
+        use_consumable_endpoint = (bool(consumable_ids and not source_ids) or bool(p.get('_use_consumable_endpoint'))) and not purpose
         failed = []
         for rid in receive_id_list:
             if use_consumable_endpoint:

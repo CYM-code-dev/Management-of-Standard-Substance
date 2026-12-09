@@ -6819,15 +6819,22 @@
     }
 
     /**
-     * 删除溶液配置单并按源类型清理领用（B/C/D 通用）。
-     * - A 标物源(originalCode="L-")：delById 后用 consumableReceive 端点补删其独立领用（LIMS 不自动清）。
-     * - B/C/D 配置液源(originalCode="B-/C-/D-")：领用由 saveSolutionConfigure 回填，delById 时 LIMS 自动回库清领用 → 直接 delById。
+     * 删除溶液配置单并补删挂在 A 标品（耗材）名下的领用（B/C/D 通用）。
+     * 领用记录挂标品名下（consumableReceive/record/{耗材id}），LIMS delById 一律不自动清；
+     * detail 行两种约定：
+     * - 行里有 consumableReceive（领用id）→ delById 后用 consumable 端点补删。
+     * - 行里无领用id（bbcd/LIMS 配置时自动建领用不回填，originalId=耗材id）→ 按耗材id + purpose(=本单编号)
+     *   目的匹配补删（delReceiveId 端点）；purpose 过滤保证不碰该耗材其他配制单的领用。
+     *   ponytail: A-B 约定的 B（originalId=领用id）查不到耗材记录会被跳过，待真实出现再加兜底。
+     * - D 工作液：B/C/D 配置液源行由 LIMS 自动回库清领用，仅 L-（A 源）行补删（originalId 兜底为领用id）。
      *   前提：创建时 pageType 正确随源类型（见 bbcdBuildWorkingSolutionPayload），否则记录畸形、连原系统都删不掉。
      * 返回 {success, message?}：success=配制单是否删除成功；message=领用清理提示。
      */
     async function deleteSolutionWithReceive(item, solType) {
-        let receiveIds = [];
-        if (solType === 'SOLUTION_TYPE_D') {
+        const isD = solType === 'SOLUTION_TYPE_D';
+        let receiveIds = [];      // 已持有领用id → consumable 端点删
+        let consumableIds = [];   // 耗材id → 按 purpose 目的匹配后 delReceiveId 删
+        if (solType !== 'SOLUTION_TYPE_A') {
             try {
                 const detailResp = await fetch('/api/lims/get_solution_detail', {
                     method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -6837,9 +6844,17 @@
                 if (detailData.success && detailData.data) {
                     const seen = new Set();
                     (detailData.data.detailList || []).forEach(dl => {
-                        if (!String(dl.originalCode || '').startsWith('L-')) return;   // 仅 A 源需补删领用
-                        const rid = String(dl.consumableReceive || dl.originalId || '').trim();
-                        if (rid && !seen.has(rid)) { seen.add(rid); receiveIds.push(rid); }
+                        if (!String(dl.originalCode || '').startsWith('L-')) return;   // 仅 A 源（标品）有挂账领用
+                        const rid = String(dl.consumableReceive || '').trim();
+                        if (rid) {
+                            if (!seen.has(rid)) { seen.add(rid); receiveIds.push(rid); }
+                            return;
+                        }
+                        const fid = String(dl.originalId || '').trim();
+                        if (!fid || seen.has(fid)) return;
+                        seen.add(fid);
+                        if (isD) receiveIds.push(fid);        // D 原兜底：A-B 约定行 originalId=领用id
+                        else consumableIds.push(fid);         // B/C：无领用id，按耗材+purpose 匹配
                     });
                 }
             } catch (e) { console.warn('查询详情异常:', e); }
@@ -6850,6 +6865,7 @@
         });
         const data = await resp.json();
         if (!data.success) return { success: false, message: data.message || '未知错误' };
+        const fail = (m) => ({ success: true, message: '配制单已删除，但领用记录清理失败: ' + m });
         if (receiveIds.length > 0) {
             try {
                 const delResp = await fetch('/api/lims/delete_receive', {
@@ -6857,12 +6873,18 @@
                     body: JSON.stringify({ ids: receiveIds, _use_consumable_endpoint: true })
                 });
                 const delData = await delResp.json();
-                if (!delData.success) {
-                    return { success: true, message: '配制单已删除，但领用记录清理失败: ' + (delData.message || '未知错误') };
-                }
-            } catch (e) {
-                return { success: true, message: '配制单已删除，但领用记录清理异常: ' + e.message };
-            }
+                if (!delData.success) return fail(delData.message || '未知错误');
+            } catch (e) { return fail(e.message); }
+        }
+        if (consumableIds.length > 0 && (item.solutionCode || item.configureOrder)) {
+            try {
+                const delResp = await fetch('/api/lims/delete_receive', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ consumable_ids: consumableIds, purpose: item.solutionCode || item.configureOrder })
+                });
+                const delData = await delResp.json();
+                if (!delData.success) return fail(delData.message || '未知错误');
+            } catch (e) { return fail(e.message); }
         }
         return { success: true };
     }
