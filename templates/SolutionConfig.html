@@ -2053,6 +2053,11 @@
             alert('没有浓度数据无法配置，请补充浓度参数后再来配置');
             return;
         }
+        // 多组分混标：N-N 单独定容路径只读单浓度会静默配错，强制走 A-BCD 混合配置
+        if (bbcdParseMultiConc(_conc)) {
+            alert('该标准品为多组分混标，请在 A-BCD 页签选择并按提示配置');
+            return;
+        }
         if (solItems.some(i => i.id === item.id)) {
             alert('该标准品已添加'); return;
         }
@@ -2840,7 +2845,9 @@
                 return;
             }
             const customType = document.getElementById('bbcdCustomType')?.value.trim() || '';
-            nameEl.value = customType ? `${effectiveCount}${customType}` + (matrixVal && solType === 'SOLUTION_TYPE_D' ? '-' + matrixVal : '') : '';
+            // 名称/编号数量段按组分数计（混标算组分数），分支判断仍按瓶数
+            const labelCount = bbcdGetEffectiveSourceCount(selectedItems, true);
+            nameEl.value = customType ? `${labelCount}${customType}` + (matrixVal && solType === 'SOLUTION_TYPE_D' ? '-' + matrixVal : '') : '';
             return;
         }
         const effectiveCount = bbcdGetEffectiveSourceCount(uniqueSources);
@@ -2849,7 +2856,8 @@
             return;
         }
         const customType = document.getElementById('bbcdCustomType')?.value.trim() || '';
-        nameEl.value = customType ? `${effectiveCount}${customType}` + (matrixVal && solType === 'SOLUTION_TYPE_D' ? '-' + matrixVal : '') : '';
+        const labelCount2 = bbcdGetEffectiveSourceCount(uniqueSources, true);
+        nameEl.value = customType ? `${labelCount2}${customType}` + (matrixVal && solType === 'SOLUTION_TYPE_D' ? '-' + matrixVal : '') : '';
     }
 
     // 从多个 solutionCode 中提取出现最多的"CK-XX"前缀（取最后一个 - 之前的部分）
@@ -2953,12 +2961,22 @@
         return (isFinite(v) && v > 0) ? v : null;
     }
 
-    function bbcdGetEffectiveSourceCount(srcList) {
+    // srcList 有效源数。expandMix=true 时多组分混标源按组分数计（编号数量段口径：
+    // 18 组分混标 + 1 瓶单源 = 19）；默认按瓶计（用于"是否单源"等分支判断，瓶数不受组分数影响）。
+    function bbcdGetEffectiveSourceCount(srcList, expandMix) {
         return Math.max(1, srcList.reduce((sum, src) => {
             let count = Number(src?.aSourceCount);
             if (!(Number.isInteger(count) && count > 0)) count = 1;
             const codes = Array.isArray(src?.sourceCodes) ? src.sourceCodes : [];
             if (count === 1 && codes.length > 1) count = codes.length;
+            if (expandMix) {
+                let cc = Number(src?.componentCount);
+                if (!(Number.isInteger(cc) && cc > 1)) {
+                    const mc = bbcdParseMultiConc(String(src?.concentrationRaw || src?.concentration || ''));
+                    cc = mc ? mc.length : 0;
+                }
+                if (Number.isInteger(cc) && cc > 1) count = cc;
+            }
             return sum + count;
         }, 0));
     }
@@ -3077,7 +3095,8 @@
             if (!concStr) { codeEl.value = ''; codeEl.classList.remove('bbcd-code-confirm'); return; }
             const codes = uniqueSources.map(s => s.solutionCode).filter(Boolean);
             const prefix = codes.length ? bbcdDominantPrefix(codes) : 'CK-CG';
-            const effectiveCount = bbcdGetEffectiveSourceCount(uniqueSources);
+            // 编号数量段按组分数计（混标算组分数），分支判断已按瓶数（uniqueSources.length）
+            const effectiveCount = bbcdGetEffectiveSourceCount(uniqueSources, true);
 
             // 使用类型字段替换 XX
             const customTypeEl = document.getElementById('bbcdCustomType');
@@ -3202,7 +3221,8 @@
 
             const codes = uniqueSources.map(s => s.solutionCode).filter(Boolean);
             const prefix = codes.length ? bbcdDominantPrefix(codes) : 'CK-CG';
-            const effectiveCount = bbcdGetEffectiveSourceCount(uniqueSources);
+            // 编号数量段按组分数计（混标算组分数）；单源分支的 sourceCount 保持按瓶计不受影响
+            const effectiveCount = bbcdGetEffectiveSourceCount(uniqueSources, true);
 
             // 使用类型字段替换 XX
             const customTypeEl = document.getElementById('bbcdCustomType');
@@ -3636,7 +3656,11 @@
         const unit = item.numUnitName || 'g';
         const concUnit = item.concentrationUnitName || (unit === 'g' ? '%' : 'μg/mL');
         const isPct = concUnit === '%';
-        const valueRaw = parseFloat(String(item.concentration || (isPct ? '99.5' : '0')).replace('%', '').trim());
+        // 多组分混标（/api/query 已把 LIMS 原串规范化为 名:值(单位);…）：整瓶=一个源，
+        // concValue 置 NaN（禁止走 parseFloat/99.5 兜底），展开在 bbcdSeedSourceRow 做
+        const rawConc = String(item.concentration || '').trim();
+        const multiConc = isPct ? null : bbcdParseMultiConc(rawConc);
+        const valueRaw = multiConc ? NaN : parseFloat(rawConc.replace('%', '').trim() || (isPct ? '99.5' : '0'));
         const src = {
             id: item.id,
             configureOrder: 'A-' + (item.id || item.no || ''),
@@ -3644,9 +3668,9 @@
             solutionCode: item.customNum || item.no || item.solutionCode || '',
             originalCode: item.originalCode || '',
             controlledNo: item.controlledNo || '',
-            concValue: isNaN(valueRaw) ? (isPct ? 99.5 : 0) : valueRaw,
+            concValue: multiConc ? NaN : (isNaN(valueRaw) ? (isPct ? 99.5 : 0) : valueRaw),
             concUnit: concUnit,
-            concentrationRaw: String(item.concentration || ''),
+            concentrationRaw: rawConc,
             constantVolume: parseFloat(item.validNum) || Number(item.constantVolume) || 0,
             validityDate: item.validDate || '',
             casNo: (item.casNo || '').trim(),
@@ -3660,12 +3684,42 @@
         return src;
     }
 
-    // 按 bbcdOpenConfig 的 B/C 单组分行结构生成一行源（共享 #bbcdMedium/#bbcdVolume 在首行）。
+    // 按 bbcdOpenConfig 的 B/C 行结构生成一行源（共享 #bbcdMedium/#bbcdVolume 在首行）。
+    // seed={src} 单组分行；seed={src,comp,compIdx,compCount} 为多组分混标源的组分行（领用量/编号/名称 rowspan 共享）。
     // % 源：称量(g)、结果 μg/mL、不做 mL 库存校验；液体源：移取(mL)、结果沿用 concUnit、校验库存。
-    function bbcdSeedSourceRow(src, idx, total) {
+    function bbcdSeedSourceRow(seed, idx, total) {
+        const src = seed.src || seed;
+        const comp = seed.comp || null;
+        const compIdx = seed.compIdx || 0;
+        const compCount = seed.compCount || 1;
+        const isComp = !!comp;
         const tr = document.createElement('tr');
-        tr._src = src;
+        if (isComp) {
+            tr._src = {
+                id: src.id,
+                configureOrder: src.configureOrder,
+                solutionName: src.solutionName,
+                solutionCode: src.solutionCode,
+                originalCode: src.originalCode,
+                controlledNo: src.controlledNo,
+                concValue: comp.value,
+                concUnit: comp.unit,
+                componentName: comp.name,
+                concentrationRaw: src.concentrationRaw,
+                constantVolume: src.constantVolume,
+                validityDate: src.validityDate,
+                casNo: src.casNo,
+                isComponent: true,
+                componentIdx: compIdx,
+                componentCount: compCount,
+                _fromStandardA: true,
+                _origItem: src._origItem,
+            };
+        } else {
+            tr._src = src;
+        }
         const isPct = !!src.isPctSource;
+        const lead = isComp && compIdx > 0;   // 组分行非首行：不渲染编号/名称/领用量
         const sharedCells = idx === 0 ? `
             <td rowspan="${total}">
                 <input id="bbcdMedium" class="form-control form-control-sm" list="solMediumOptions" placeholder="选择或输入" autocomplete="off">
@@ -3679,14 +3733,24 @@
         const gDec = bbcdGDecimals(document.getElementById('bbcdDevice')?.value);
         const qtyStep = isPct ? (gDec === 5 ? '0.00001' : '0.0001') : '0.001';
         const qtyMin = isPct ? (gDec === 5 ? '0.00001' : '0.0001') : '0.001';
-        const resultUnit = isPct ? (src.pctConcUnit || 'μg/mL') : src.concUnit;
-        tr.innerHTML = `
-            <td><span class="bbcd-c-order">${bbcdEsc(src.configureOrder)}</span></td>
-            <td class="text-start small"><span class="bbcd-c-srcName">${bbcdEsc(src.solutionName)}</span></td>
-            <td><span class="bbcd-c-srcConc"${stockTitle}>${isNaN(src.concValue) ? '—' : src.concValue + ' ' + bbcdEsc(src.concUnit)}</span></td>
-            <td><input type="number" class="form-control form-control-sm bbcd-c-qty" step="${qtyStep}" min="${qtyMin}"${maxAttr} style="-moz-appearance:textfield;"></td>
-            ${sharedCells}
-            <td class="text-nowrap"><input type="number" class="form-control form-control-sm d-inline-block bbcd-c-conc-input" style="width:92px" step="0.0001" min="0" placeholder="—" title="默认按公式计算，可直接修改"><span class="bbcd-c-unit ms-1 text-muted small">${bbcdEsc(resultUnit)}</span></td>`;
+        const resultUnit = isPct ? (src.pctConcUnit || 'μg/mL') : tr._src.concUnit;
+        const concTxt = isComp
+            ? `${bbcdEsc(comp.name)}: ${comp.value} ${bbcdEsc(comp.unit)}`
+            : (isNaN(src.concValue) ? '—' : src.concValue + ' ' + bbcdEsc(src.concUnit));
+        let rowHTML = '';
+        if (!lead) {
+            const compRowspan = isComp ? ` rowspan="${compCount}"` : '';
+            rowHTML += `<td${compRowspan}><span class="bbcd-c-order">${bbcdEsc(src.configureOrder)}</span></td>`;
+            rowHTML += `<td${compRowspan} class="text-start small"><span class="bbcd-c-srcName">${bbcdEsc(src.solutionName)}</span></td>`;
+        }
+        rowHTML += `<td><span class="bbcd-c-srcConc"${stockTitle}>${concTxt}</span></td>`;
+        if (!lead) {
+            const compRowspan = isComp ? ` rowspan="${compCount}"` : '';
+            rowHTML += `<td${compRowspan}><input type="number" class="form-control form-control-sm bbcd-c-qty" step="${qtyStep}" min="${qtyMin}"${maxAttr} style="-moz-appearance:textfield;"></td>`;
+        }
+        rowHTML += `${sharedCells}`;
+        rowHTML += `<td class="text-nowrap"><input type="number" class="form-control form-control-sm d-inline-block bbcd-c-conc-input" style="width:92px" step="0.0001" min="0" placeholder="—" title="默认按公式计算，可直接修改"><span class="bbcd-c-unit ms-1 text-muted small">${bbcdEsc(resultUnit)}</span></td>`;
+        tr.innerHTML = rowHTML;
         document.querySelector('#bbcdConfigTable tbody').appendChild(tr);
         return tr;
     }
@@ -3744,7 +3808,14 @@
         const anyLiquid = sources.some(s => !s.isPctSource);
         const qtyHeader = (anyPct && anyLiquid) ? '领用量(g/mL)' : (anyPct ? '领用量(g)' : '领用量(mL)');
         document.querySelector('#bbcdConfigTable thead').innerHTML = '<tr><th>编号</th><th>源名称</th><th>源浓度</th><th>' + qtyHeader + '</th><th style="min-width:90px;">溶剂/介质</th><th style="min-width:110px;width:110px;">定容体积(mL)</th><th style="min-width:160px;">计算浓度</th></tr>';
-        sources.forEach((src, idx) => bbcdSeedSourceRow(src, idx, sources.length));
+        // 多组分混标源展开成组分行（整瓶共享一个领用量，结构与 bbcdOpenConfig 多组分一致）
+        const seedRows = [];
+        sources.forEach(src => {
+            const mc = bbcdParseMultiConc(src.concentrationRaw);
+            if (mc) mc.forEach((comp, compIdx) => seedRows.push({ src, comp, compIdx, compCount: mc.length }));
+            else seedRows.push({ src });
+        });
+        seedRows.forEach((seed, idx) => bbcdSeedSourceRow(seed, idx, seedRows.length));
 
         // % 源（称量 g）时显示配置设备：CK-SB056-CN 天平领用量支持 5 位小数（与详情模式一致）
         const anyPctDev = sources.some(s => s.isPctSource);
@@ -3774,10 +3845,13 @@
         }
         if (!liquid.length) return;
 
-        // 映射成 D 表格 item（bbcdRenderWorkingSolutionTable 期望 concentration 字符串）
+        // 映射成 D 表格 item（bbcdRenderWorkingSolutionTable 期望 concentration 字符串）。
+        // 多组分混标：直接透传规范化的 名:值(单位);… 串（表格按组分自动展开），不走 parseFloat（会静默变 0）
         const dItems = liquid.map(it => {
             const concUnit = it.concentrationUnitName || 'μg/mL';
-            const valueRaw = parseFloat(String(it.concentration || '0').replace(/[^\d.]/g, '').trim());
+            const rawConc = String(it.concentration || '').trim();
+            const multiConc = bbcdParseMultiConc(rawConc);
+            const valueRaw = multiConc ? NaN : parseFloat(rawConc.replace(/[^\d.]/g, '').trim());
             return {
                 id: it.id,
                 configureOrder: 'A-' + (it.id || it.no || ''),
@@ -3785,7 +3859,7 @@
                 solutionCode: it.customNum || it.no || it.solutionCode || '',
                 originalCode: '',
                 controlledNo: it.controlledNo || '',
-                concentration: (isNaN(valueRaw) ? 0 : valueRaw) + '(' + concUnit + ')',
+                concentration: multiConc ? rawConc : ((isNaN(valueRaw) ? 0 : valueRaw) + '(' + concUnit + ')'),
                 constantVolume: parseFloat(it.validNum) || Number(it.constantVolume) || 0,
                 validityDate: it.validDate || '',
                 customType: it.customType || '',
@@ -5576,6 +5650,10 @@
 
         // 计算逐级/非逐级链式浓度（与详情模式推断共用 bbcdComputeWorkingSolutionChain）
         const { chainConcs, sourceGroups, isMultiSource, overallMeanSrcConc } = bbcdComputeWorkingSolutionChain(isGradual);
+        // 单瓶混标（组数=1 但组内多组分）也按"多源"口径出编号/浓度表：
+        // 编号保留 [C1-Cn] 交后端按稀释点替换 C 级别；is_multi_source 触发后端 C 替代与 RF10-11 追加页。
+        // 链式浓度数值不受影响（单组时 overallMeanSrcConc 与组均值本相同），只影响编号/标志位。
+        const isEffMulti = isMultiSource || sourceGroups.some(g => g.isMulti);
 
         // Build detail_list
         const detailList = [];
@@ -5613,9 +5691,9 @@
             // Per-row code: replace range [x-y] with specific concentration
             // 单源（单标）时 [C1-Cn] 级别区间也换成实际浓度；多源保持原样（后端按级别替换）
             const concStr = bbcdFmtConc(resultConc);
-            const rowCode = baseCode.replace(isMultiSource ? /\[[\d.\-]+\]/ : /\[[\d.\-]+\]|\[C\d+(?:-C\d+)+\]/, concStr);
+            const rowCode = baseCode.replace(isEffMulti ? /\[[\d.\-]+\]/ : /\[[\d.\-]+\]|\[C\d+(?:-C\d+)+\]/, concStr);
 
-            if (i > 0 && isMultiSource) {
+            if (i > 0 && isEffMulti) {
                 // Serial chain point for multi-source: ONE row per dilution point
                 const firstSrc = sourceGroups[0].rows[0]._src;
                 const qtyEl = sourceGroups[0].rows[0].querySelector(`.bbcd-d-qty[data-dilution="${i}"]`);
@@ -5659,7 +5737,7 @@
                         ownConc = isFinite(_cEd) ? _cEd : (isFinite(_calc) ? _calc : resultConc);
                     }
                     const grpConcStr = bbcdFmtConc(bbcdRoundConc(ownConc));
-                    const grpRowCode = baseCode.replace(isMultiSource ? /\[[\d.\-]+\]/ : /\[[\d.\-]+\]|\[C\d+(?:-C\d+)+\]/, grpConcStr);
+                    const grpRowCode = baseCode.replace(isEffMulti ? /\[[\d.\-]+\]/ : /\[[\d.\-]+\]|\[C\d+(?:-C\d+)+\]/, grpConcStr);
 
                     if (grp.isMulti) {
                         const origConc = i === 0
@@ -5707,7 +5785,7 @@
             humidity:          document.getElementById('bbcdHumid').value.trim(),
             storage_condition: document.getElementById('bbcdStorage').value || '',
             custom_type:       document.getElementById('bbcdCustomType').value.trim(),
-            is_multi_source:   isMultiSource,
+            is_multi_source:   isEffMulti,
             use_uv_template:   document.getElementById('bbcdUVMode')?.checked || false,
             detail_list:       detailList,
             conc_table: {      // RF10-11 浓度表数据，后端仅在登录部门为日化实验室时渲染追加页
@@ -5773,7 +5851,8 @@
             }
         });
 
-        const detailList = sourceGroups.map(group => {
+        const detailList = [];
+        sourceGroups.forEach(group => {
             const firstTr = group.rows[0];
             const firstSrc = firstTr._src;
             const qtyInput = firstTr.querySelector('.bbcd-c-qty')?.value;
@@ -5785,19 +5864,26 @@
                 : null;
 
             if (group.isMulti) {
-                const meanConc = bbcdRoundConc(group.rows.reduce((s, tr) => s + tr._src.concValue, 0) / group.rows.length);
-                return {
-                    originalName: firstSrc.solutionName,
-                    originalConcentration: `${bbcdFmtConc(meanConc)}(${firstSrc.concUnit})`,
-                    receivedQuantity: _detailMlQty || bbcdFmtQty(qty),
-                    medium, volume: volStr,
-                    configurationConcentration: bbcdMeanDilutedConc(group.rows.map(tr => tr._src.concValue), qty, volume),
-                    configurationUnit: firstSrc.concUnit,
-                    originalNo: firstSrc.solutionCode ? `${firstSrc.configureOrder}\n${firstSrc.solutionCode}` : firstSrc.configureOrder,
-                };
+                // 混标源：逐组分行展开。共享列（瓶名/取量/介质/体积/编号）每行都填同值——
+                // 后端按"值相等+同稀释点"纵向合并，空值会导致合并失效；componentName 供后端
+                // 在母体标液列直接显示物质名称（带圈序号在正文里无编号可对应）
+                group.rows.forEach(tr => {
+                    const s = tr._src;
+                    const c = bbcdRoundConc(s.concValue * qty / volume);
+                    detailList.push({
+                        componentName: s.componentName || '',
+                        originalName: s.solutionName,
+                        originalConcentration: `${s.concValue}(${s.concUnit})`,
+                        receivedQuantity: _detailMlQty || bbcdFmtQty(qty),
+                        medium, volume: volStr,
+                        configurationConcentration: bbcdFmtConc(c),
+                        configurationUnit: s.concUnit,
+                        originalNo: s.solutionCode ? `${s.configureOrder}\n${s.solutionCode}` : s.configureOrder,
+                    });
+                });
             } else {
                 const c = bbcdRoundConc(firstSrc.concValue * qty / volume);
-                return {
+                detailList.push({
                     originalName: firstSrc.solutionName,
                     originalConcentration: firstSrc.concentrationRaw,
                     receivedQuantity: _detailMlQty || bbcdFmtQty(qty),
@@ -5805,7 +5891,7 @@
                     configurationConcentration: bbcdFmtConc(c),
                     configurationUnit: firstSrc.concUnit,
                     originalNo: firstSrc.solutionCode ? `${firstSrc.configureOrder}\n${firstSrc.solutionCode}` : firstSrc.configureOrder,
-                };
+                });
             }
         });
         return {
@@ -6128,6 +6214,39 @@
                 if (rQty > 0 && rVol > 0 && Math.abs(rQty - rVol) < 0.001) return;
                 // Use dl.originalNo if available, otherwise resolve from recLookup
                 const dl = (r._detail_list || [{}])[0] || {};
+                // 混标储备液/应用液（detail 为多组分串）：按组分逐行展开，与该记录单独导出的
+                // "物质名+浓度"详情一致（componentName 供后端母体标液列两行显示物质名）
+                const _mc = bbcdParseMultiConc(dl.concentrationCount || dl.originalConcentration || '');
+                if (_mc) {
+                    const _cfg = {};
+                    (bbcdParseMultiConc(dl.configurationConcentration || '') || []).forEach(c => { _cfg[c.name] = c.value; });
+                    const noStr0 = dl.originalNo || '';
+                    const orderPart0 = noStr0.split('\n')[0].trim() || dl.originalCode || r.configure_order;
+                    const pRec0 = recLookup[dl.originalCode || orderPart0] || recLookup[orderPart0];
+                    const pCode0 = pRec0 ? (pRec0.solution_code || pRec0.controlled_no) : '';
+                    const noStrM = pCode0 ? `${orderPart0}\n${pCode0}` : (noStr0.includes('\n') ? noStr0 : `${orderPart0}\n${r.solution_code || ''}`);
+                    _mc.forEach(comp => {
+                        const _bv = _cfg[comp.name];
+                        ancestorItems.push({
+                            dilutionIdx,
+                            componentName: comp.name,
+                            originalName: dl.originalName || r.parent_name || '',
+                            originalConcentration: `${comp.value}(${comp.unit})`,
+                            receivedQuantity: bbcdFmtMergedQty(r.received_quantity, r.received_unit || 'mL'),
+                            receivedUint: r.received_unit || 'mL',
+                            medium: r.medium || '',
+                            volume: r.constant_volume || '',
+                            configurationConcentration: isFinite(_bv) ? String(_bv) : (_extractConcVal(concStr) || ''),
+                            configurationUnit: comp.unit || _extractConcUnit(concStr),
+                            originalNo: noStrM,
+                            resultCode: r.solution_code || '',
+                            configureDate: r.configure_date || '',
+                            validityDate: (r.validity_date || '').slice(0, 10),
+                            _skip_body: isWT,
+                        });
+                    });
+                    return;
+                }
                 let noStr = dl.originalNo || '';
                 const orderPart = noStr.split('\n')[0].trim() || dl.originalCode || r.configure_order;
                 const lookupKey = dl.originalCode || orderPart;
@@ -6255,12 +6374,14 @@
             const receiveDate = configureDate + ' ' + new Date().toTimeString().slice(0, 8);
             const solCode = document.getElementById('bbcdSolutionCode').value.trim();
 
-            // 1. 逐个标准品领用（拿 receive_id，与 solSave 一致）
+            // 1. 逐个标准品领用（拿 receive_id，与 solSave 一致）。
+            //    混标源展开后的组分行（componentIdx>0）没有自己的领用量输入，跳过——否则一瓶标品会被领用 N 次
             const items = [];
             for (const tr of rows) {
                 const src = tr._src;
                 const o = src._origItem || {};
                 const qtyEl = tr.querySelector('.bbcd-c-qty');
+                if (!qtyEl) continue;
                 const qty = parseFloat(qtyEl?.value);
                 if (!qty || qty <= 0) { alert(`请填写 ${src.solutionName} 的领用量`); return; }
                 const unit = o.numUnitName || 'g';
@@ -6311,10 +6432,13 @@
             const data = await resp.json();
             if (!data.success) { alert('保存失败: ' + (data.message || '未知错误')); return; }
 
-            // 3. Excel 使用情况（每个标准品标记开封）
+            // 3. Excel 使用情况（每个标准品标记开封；混标展开的组分行已由上方领用循环去重）
+            const markedLabNos = new Set();
             for (const tr of rows) {
                 const o = (tr._src._origItem) || {};
                 const labNo = o.customNum ? o.customNum.trim() : '';
+                if (!labNo || markedLabNos.has(labNo)) continue;
+                markedLabNos.add(labNo);
                 if (labNo && labNo !== '/' && labNo !== '') {
                     try { await updateExcelUsage(labNo, '开封'); } catch (_) {}
                 }
@@ -9475,6 +9599,13 @@
                 setTimeout(() => bbcdOpenConfigFromA_D(items), 350);
                 return;
             }
+            // 混标（多组分）源不支持 N-N 单独定容路径（会被当单浓度静默配错），恒走 N-1 混合
+            if (items.some(it => bbcdParseMultiConc(String(it.concentration || '')))) {
+                window.abcdSelectedType = null;
+                window.abcdPendingItems = null;
+                setTimeout(() => bbcdOpenMixFromStandards(items, solType), 350);
+                return;
+            }
             // B/C 且 ≥2 项：保留 solType/items，弹拓扑选择
             if (items.length >= 2) {
                 window.abcdTopology = null;
@@ -10083,7 +10214,9 @@
                 const mxMatch = solutionCode.match(/-\d{8}-(.+)$/);
                 const mx = mxMatch ? mxMatch[1] : '';
                 const baseCode = solutionCode.replace(/-\[[^\]]+\]-\d{8}(?:-.+)?$/, '');
-                const isMultiWs = bbcdComputeWorkingSolutionChain(false).isMultiSource;
+                // 单瓶混标（组数=1 但多组分）也按多源口径：编号浓度段用级别 C{点数-序号}，与导出一致
+                const _chainWs = bbcdComputeWorkingSolutionChain(false);
+                const isMultiWs = _chainWs.isMultiSource || _chainWs.sourceGroups.some(g => g.isMulti);
 
                 for (let i = 0; i < count; i++) {
                     const avg = bbcdGetPointMeanConc(i);

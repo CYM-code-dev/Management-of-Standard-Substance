@@ -35,6 +35,8 @@ app.secret_key = 'a-fixed-secret-key-for-login-system-2026'
 @app.after_request
 def _close_conn(resp):
     resp.headers["Connection"] = "close"   # 服务重启后浏览器不会拿死连接发 POST（点击无反应）
+    if resp.mimetype == 'text/html':
+        resp.headers["Cache-Control"] = "no-cache"   # 页面更新后浏览器不再用启发式缓存的旧 HTML/JS（避免前端旧后端新错位）
     return resp
 CORS(app, supports_credentials=True)
 
@@ -841,6 +843,55 @@ def logout():
     get_system().logout()
     return jsonify({"success": True})
 
+def _parse_multi_conc_str(s):
+    """'名1:值1(单位);名2:值2(单位)' → [(名, 值), ...]；不足 2 组分或格式不符返回 None。"""
+    comps = []
+    for seg in str(s or '').split(';'):
+        seg = seg.strip()
+        pos = seg.rfind(':')
+        if pos <= 0:
+            continue
+        m = re.fullmatch(r'([\d.]+)\s*\(([^)]+)\)', seg[pos + 1:].strip())
+        if m:
+            try:
+                comps.append((seg[:pos].strip(), float(m.group(1))))
+            except ValueError:
+                pass
+    return comps if len(comps) > 1 else None
+
+
+def _normalize_consumable_item(item):
+    """查询返回前就地规范化混标（多组分标准品）item（只改本服务返回的 JSON，绝不回写 LIMS）。
+
+    LIMS 录入端的多组分浓度串为 '名:值;名:值'（值无括号单位，单位统一在 concentrationUnitName，
+    真实样例 CK-CN-2026004）；程序内多组分机制要求 '名:值(单位);名:值(单位)'（与已保存 B 记录
+    selectBySCId id=27917 同构），此处改写 concentration。单值串、已是括号格式的串、无全局单位时
+    不改写（幂等）；值非法的组分整段跳过，剩余组分仍 ≥2 才改写（否则保持原样走单源模式）。"""
+    conc = str(item.get('concentration') or '').strip()
+    unit = str(item.get('concentrationUnitName') or '').strip()
+    if not conc or ';' not in conc or ':' not in conc or not unit:
+        return item
+    parts = []
+    for seg in conc.split(';'):
+        seg = seg.strip()
+        if not seg:
+            continue
+        pos = seg.rfind(':')   # 组分名可含括号（如"十三吗啉(克林菌)"），必须按最后一个冒号切
+        if pos <= 0:
+            continue
+        name, val = seg[:pos].strip(), seg[pos + 1:].strip()
+        if val.endswith(')'):   # 该段已带括号单位 → 整串已是程序格式，原样返回
+            return item
+        try:
+            float(val)
+        except ValueError:
+            continue
+        parts.append(f"{name}:{val}({unit})")
+    if len(parts) > 1:
+        item['concentration'] = ';'.join(parts)
+    return item
+
+
 @app.route('/api/query')
 def query():
     if not session.get('logged_in'): return jsonify({"success": False, "message": "未登录"}), 401
@@ -882,7 +933,7 @@ def query():
         result = resp.json()
         rd = result.get("resultData") or {}
         if result.get("success"):
-            vo_list = rd.get("voList", [])
+            vo_list = [_normalize_consumable_item(v) for v in rd.get("voList", [])]
             records = rd.get("records") or rd.get("totalCount") or rd.get("totalRecords") or 0
             page = rd.get("page", 1)
             total = rd.get("total")
@@ -2961,29 +3012,62 @@ def lims_save_solution_mix():
         conc_display = _fmt_conc(config_conc, original_unit)
         qty_display = _fmt_qty(use_quantity, received_unit, p.get('device_names'))
 
-        detail_items.append({
-            "id": None, "createDatetime": now_str, "serialVersionUID": None,
-            "configureId": None, "originalId": receive_id,
-            "originalCode": it.get('original_code') or f"L-{receive_id}",
-            "originalName": original_name,
-            "originalConcentration": f"{purity_str}({original_unit})",
-            "concentrationCount": f"{purity_str}({original_unit})",
-            "originalUnit": original_unit,
-            "receivedQuantity": qty_display, "receivedUint": received_unit,
-            "useUantity": qty_display, "useUnit": received_unit,
-            "medium": medium,
-            "volume": vol_display, "unit": "mL",
-            "configurationConcentration": conc_display,
-            "configurationUnit": "μg/mL", "configurationUncertainty": None,
-            "remark": None, "consumableReceive": None, "dataid": original_id,
-            "configurationRecordId": None, "creatorName": None, "creatorId": None,
-            "modifierName": None, "modifyDatetime": now_str,
-            "conversionFactor": None if original_unit == "μg/mL" else "1",
-            "dilutionFactor": None,
-            "originalNo": original_no,
-            "_X_ID": f"row_{int(time.time()) + idx}",
-        })
-        conc_parts.append(f"{original_name}:{conc_display}(μg/mL)")
+        mix_comps = _parse_multi_conc_str(purity_str)
+        if mix_comps:
+            # 多组分混标源（purity_str='名:值(单位);…'）：逐组分稀释，一个 detail 带全部组分。
+            # 与前端 bbcdBuildPayload 多组分分支、已存 B 记录（selectBySCId id=27917）同构。
+            comp_parts = []
+            for _cn, _cv in mix_comps:
+                _cc = _round_conc(_cv * use_quantity / volume_ml, original_unit)
+                _cs = _fmt_conc(_cc, original_unit)
+                comp_parts.append(f"{_cn}:{_cs}")
+                conc_parts.append(f"{_cn}:{_cs}({original_unit})")
+            detail_items.append({
+                "id": None, "createDatetime": now_str, "serialVersionUID": None,
+                "configureId": None, "originalId": receive_id,
+                "originalCode": it.get('original_code') or f"L-{receive_id}",
+                "originalName": original_name,
+                "originalConcentration": purity_str,
+                "concentrationCount": purity_str,
+                "originalUnit": original_unit,
+                "receivedQuantity": qty_display, "receivedUint": received_unit,
+                "useUantity": qty_display, "useUnit": received_unit,
+                "medium": medium,
+                "volume": vol_display, "unit": "mL",
+                "configurationConcentration": ";".join(comp_parts),
+                "configurationUnit": original_unit, "configurationUncertainty": None,
+                "remark": None, "consumableReceive": None, "dataid": original_id,
+                "configurationRecordId": None, "creatorName": None, "creatorId": None,
+                "modifierName": None, "modifyDatetime": now_str,
+                "conversionFactor": None if original_unit == "μg/mL" else "1",
+                "dilutionFactor": None,
+                "originalNo": original_no,
+                "_X_ID": f"row_{int(time.time()) + idx}",
+            })
+        else:
+            detail_items.append({
+                "id": None, "createDatetime": now_str, "serialVersionUID": None,
+                "configureId": None, "originalId": receive_id,
+                "originalCode": it.get('original_code') or f"L-{receive_id}",
+                "originalName": original_name,
+                "originalConcentration": f"{purity_str}({original_unit})",
+                "concentrationCount": f"{purity_str}({original_unit})",
+                "originalUnit": original_unit,
+                "receivedQuantity": qty_display, "receivedUint": received_unit,
+                "useUantity": qty_display, "useUnit": received_unit,
+                "medium": medium,
+                "volume": vol_display, "unit": "mL",
+                "configurationConcentration": conc_display,
+                "configurationUnit": "μg/mL", "configurationUncertainty": None,
+                "remark": None, "consumableReceive": None, "dataid": original_id,
+                "configurationRecordId": None, "creatorName": None, "creatorId": None,
+                "modifierName": None, "modifyDatetime": now_str,
+                "conversionFactor": None if original_unit == "μg/mL" else "1",
+                "dilutionFactor": None,
+                "originalNo": original_no,
+                "_X_ID": f"row_{int(time.time()) + idx}",
+            })
+            conc_parts.append(f"{original_name}:{conc_display}(μg/mL)")
         original_code_parts.append(f"A-{original_id}")
         if controlled_no:
             controlled_parts.append(controlled_no)
@@ -4410,10 +4494,12 @@ def _merge_pdfs(pdf_pages):
 
 
 
-def _append_rf10_11_conc_table(doc, conc_table):
+def _append_rf10_11_conc_table(doc, conc_table, include_mother=False):
     """RF10-11 标准溶液浓度表：追加到工作液配制记录 docx 末尾（新起一页）。
     版式复刻 word_templates/RF10-11 标准溶液浓度表.xls：
-    列固定 C1..C6+母液，行=目标物（名称+源编号两行），浓度串由前端按纸质口径算好传入。"""
+    列固定 C1..C6+母液，行=目标物（名称+源编号两行），浓度串由前端按纸质口径算好传入。
+    include_mother：最右追加"母液"列（各组分在源液中的浓度，前端 mother 字段）——
+    单独导出正文没有母液行时用它补源液信息；合并导出正文已有母液行，不加。"""
     from docx.shared import Pt, Cm
     from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
     from docx.enum.section import WD_SECTION
@@ -4426,6 +4512,7 @@ def _append_rf10_11_conc_table(doc, conc_table):
     levels = [int(m.group(1)) for r in rows for k in (r.get('cells') or {})
               for m in [re.fullmatch(r'C(\d+)', str(k))] if m]
     n_lvl = max(levels, default=6)
+    has_mother = include_mother and any(str(r.get('mother') or '').strip() for r in rows)
 
     # 新节=新页：断开页眉链接，整段克隆模板页眉（公司名/英文行格式与 RF10-10 页完全一致），
     # 仅把表单号 RT/RF10-10/8-1 替换为 RT/RF10-11/8-0。页脚保持链接继承「第x页共x页」。
@@ -4476,7 +4563,7 @@ def _append_rf10_11_conc_table(doc, conc_table):
     r = p.add_run('标准溶液浓度表')
     r.font.size = Pt(10.5)   # 五号，不加粗
 
-    tbl = doc.add_table(rows=1 + len(rows), cols=1 + n_lvl)
+    tbl = doc.add_table(rows=1 + len(rows), cols=1 + n_lvl + (1 if has_mother else 0))
     from docx.enum.table import WD_TABLE_ALIGNMENT
     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
     # RF10-10 模板未定义 'Table Grid' 样式，边框直接写 tblBorders
@@ -4514,15 +4601,20 @@ def _append_rf10_11_conc_table(doc, conc_table):
     _tcPr.append(_tcB)
     for j in range(n_lvl):
         _docx_set_tc_multi_lines(hdr.cells[1 + j]._tc, [f'C{j + 1}', f'({unit})'], sz=sz)
+    if has_mother:
+        _stock = str(conc_table.get('stock') or '').strip()
+        _docx_set_tc_multi_lines(hdr.cells[1 + n_lvl]._tc, [f'母液{_stock}', f'({unit})'], sz=sz)
     for i, row in enumerate(rows):
         cells = tbl.rows[1 + i].cells
-        # 第一列只保留目标物名称，左对齐（其余列居中）；母液列已按需求删除
+        # 第一列只保留目标物名称，左对齐（其余列居中）；母液列仅单独导出恢复（合并导出正文已带母液行）
         _docx_set_tc_text(cells[0]._tc, row.get('name', ''), center=False, sz=sz)
         row_cells = row.get('cells') or {}
         for j in range(n_lvl):
             _docx_set_tc_text(cells[1 + j]._tc, row_cells.get(f'C{j + 1}', ''), sz=sz)
+        if has_mother:
+            _docx_set_tc_text(cells[1 + n_lvl]._tc, str(row.get('mother') or ''), sz=sz)
     # 数据列宽随级别数自适应（6 级时≈1.54cm，与原版式一致；页宽装不下时压缩）
-    _cw = min(1.54, 9.3 / n_lvl)
+    _cw = min(1.54, 9.3 / (n_lvl + (1 if has_mother else 0)))
     for trow in tbl.rows:
         trow.cells[0].width = Cm(4.6)
         for c in list(trow.cells)[1:]:
@@ -4742,7 +4834,8 @@ def lims_export_bbcd_docx():
     _fill_tc1(tc4, f'浓度\n({conc_unit})' if use_uv else f'浓度({conc_unit})')
 
     # Header concentration: single source → specific value, multi source → 见下表
-    if len(top_items) <= 1:
+    # （单瓶混标 D 按多源口径：payload is_multi_source=true 时同样显示见下表，数值在浓度表）
+    if len(top_items) <= 1 and not p.get('is_multi_source'):
         cv = _parse_conc_val(top_items[0].get('originalConcentration', '')) if top_items else ''
         _fill_tc1(tc5, cv)
     else:
@@ -4808,6 +4901,7 @@ def lims_export_bbcd_docx():
             item_result_code = original_no.split('\n')[-1].strip() if original_no else ''
         row_values.append({
             'name':          item.get('originalName', ''),
+            'comp_name':     str(item.get('componentName', '') or ''),
             'conc_val':      _parse_conc_val(item.get('originalConcentration', '')),
             'qty':           str(item.get('receivedQuantity', '')),
             'medium':        item.get('medium', ''),
@@ -4823,7 +4917,9 @@ def lims_export_bbcd_docx():
 
     # Detect multi-source: count how many rows belong to dilution point 0
     first_dil_rows = sum(1 for rv in row_values if rv['dilutionIdx'] == 0)
-    is_multi_source = is_working and first_dil_rows > 1
+    # 单瓶混标 D：每点位只有一行（first_dil_rows=1），前端 payload 带 is_multi_source=true
+    # 表示"有效多源"（编号保留 [C1-Cn] 待 C 级别替换、追加 RF10-11），与多源同口径
+    is_multi_source = is_working and (first_dil_rows > 1 or bool(p.get('is_multi_source')))
 
     # 逐级稀释行（纸质口径，仅多源）：基码含 C 级别区段（如 -C1-C2-…-C6-）或日化区间 [C1-C{点数}] 时，
     # 级别 = C(点数-dilutionIdx)（母液行→C{点数}、点1→C{点数-1}…点N→C1，与自编号区间一致）。
@@ -4837,17 +4933,26 @@ def lims_export_bbcd_docx():
             _n = max((rv['dilutionIdx'] or 0) for rv in row_values) + 1   # 稀释点数
             for rv in row_values:
                 di = rv['dilutionIdx'] or 0
+                if di < 0:
+                    continue   # 合并导出的上级储备液/称量行：保留真实数值，不做 C 级别替换
                 if 1 <= _n - di <= 6:
                     lvl = f'C{_n - di}'
                     base = rv['result_code'] or solution_code
-                    if di:   # 稀释行：母体标液列=上一级别、浓度列=本级别
+                    if di:   # 稀释行：母体标液列=上一级别
                         rv['conc_val'] = f'C{_n - di + 1}'
-                        rv['result_conc'] = lvl
+                    # 浓度列=本级别（母液行 di=0 → C{点数}，如 2261.00 → C5；与自编号区间一致）
+                    rv['result_conc'] = lvl
                     rv['result_code'] = re.sub(r'\[C1-C\d+\]|C\d(?:-C\d)+', lvl, base, count=1)
 
-    # 母体标液列带圈序号（与标准品行序号对应，条目数 >5 才加；逐级稀释行 C6/C5… 不加）
+    # 母体标液列带圈序号（与标准品行序号对应，条目数 >5 才加；逐级稀释行 C6/C5… 不加）。
+    # 混标导出（payload 带 componentName）：不用带圈序号——浓度表无编号可对应，直接显示物质名称
+    # （组分行两行"物质名+浓度值"；混标混合导出时普通源行也带源名，正文行与浓度表一一对应）
+    _mix_mode = any(rv['comp_name'] for rv in row_values)
     _item_rows = [rv for rv in row_values if not (is_working and rv['dilutionIdx'] > 0)]
-    if len(_item_rows) > 5:
+    if _mix_mode:
+        for _rv in _item_rows:
+            _rv['conc_name'] = _rv['comp_name'] or _rv['name'] or ''
+    elif len(_item_rows) > 5:
         for _k, _rv in enumerate(_item_rows):
             _rv['conc_val'] = f'{_circled(_k + 1)}{_rv["conc_val"]}'
 
@@ -4898,16 +5003,26 @@ def lims_export_bbcd_docx():
         if len(tcs) < n_data_tcs:
             continue
 
-        # 母体标液：只显示浓度值（>5 项时带圈序号与标准品行对应），名称一律不显示
-        _set_tc_text(tcs[0], row_values[i]['conc_val'])
-
-        # 取量
-        _set_tc_text(tcs[1], row_values[i]['qty'])
+        # 母体标液：常规导出只显示浓度值（>5 项时带圈序号），混标导出两行显示"物质名+浓度值"
+        if row_values[i].get('conc_name'):
+            _docx_set_tc_two_lines(tcs[0], row_values[i]['conc_name'], row_values[i]['conc_val'], sz=18)
+        else:
+            _set_tc_text(tcs[0], row_values[i]['conc_val'])
 
         # Determine if 编号 would merge with previous row
         same_dilution = i > 0 and row_values[i]['dilutionIdx'] == row_values[i - 1]['dilutionIdx']
         code_same_as_prev = i > 0 and row_values[i]['result_code'] == row_values[i - 1]['result_code']
         code_should_merge = same_dilution and code_same_as_prev
+
+        # 取量：与编号列同步合并（同稀释点+同编号且取量相同 → 纵向合并）。混标展开的组分行
+        # 共享同一取量/编号 → 合并为一格；合并导出跨记录编号不同、工作液各组点位取量不同 → 照常逐行
+        if code_should_merge and row_values[i]['qty'] == row_values[i - 1]['qty']:
+            _clear_tc(tcs[1])
+            tcs[1].append(_make_para('', center=True))
+            _set_vmerge(tcs[1], 'continue')
+        else:
+            _set_tc_text(tcs[1], row_values[i]['qty'])
+            _set_vmerge(tcs[1], 'restart')
 
         # Fill mapped columns
         for tc_idx in fill_tc_indices:
@@ -4932,14 +5047,24 @@ def lims_export_bbcd_docx():
                 _set_tc_text(tcs[tc_idx], val)
 
     buf = io.BytesIO()
-    # 日化实验室导出工作液配制记录时，追加 RF10-11 标准溶液浓度表一页（UV 校准曲线模板除外；单源不追加）
+    # 日化实验室导出工作液配制记录时，追加 RF10-11 标准溶液浓度表一页（UV 校准曲线模板除外；单源不追加）。
+    # B/C 混标导出不追加：正文母体标液列已两行显示"物质名+浓度值"，无需浓度表
     conc_table = p.get('conc_table') or {}
     if is_multi_source and (not use_uv) and conc_table.get('rows') and '日化实验室' in (session.get('org_name') or ''):
         system = get_system()
         if system.current_user != session.get('username', ''):
             system.current_user = session.get('username', '')
             system.load_session()
-        _append_rf10_11_conc_table(doc, conc_table)
+        # 母液列表头带源液均值浓度（正文母液行的母体标液数值，如 22610.00 → 表头"母液22610.00"）
+        _stock = ''
+        for rv in row_values:
+            if (rv['dilutionIdx'] or 0) == 0:
+                _m = re.match(r'^[\d.]+', str(rv['conc_val'] or ''))
+                _stock = _m.group(0) if _m else ''
+                break
+        if _stock:
+            conc_table = {**conc_table, 'stock': _stock}
+        _append_rf10_11_conc_table(doc, conc_table, include_mother=not is_merged)
     doc.save(buf)
     buf.seek(0)
     from flask import send_file
