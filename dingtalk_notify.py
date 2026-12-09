@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -69,6 +70,12 @@ _order_reminded_nos = {}         # 16143下单提醒：已提醒过的单号 →
 # 16143项目下单提醒时段（工作日16:00一次）
 _ORDER_SLOTS = ("16:00",)
 
+_last_exceed_notify_date = None  # 超标月报：当天已成功发送（或确认无超标）→ 当天不再重试
+_last_exceed_attempt_dt = None   # 超标月报：上次尝试时刻 → 控制重试间隔
+
+# 超标周报：每周三 [9,11) 窗口触发（节假日顺延下一工作日）；默认实验室名单（config orgs 可覆盖）
+_EXCEED_ORGS_DEFAULT = ("消费品实验室", "食品接触材料实验室", "物理实验室", "医疗器械实验室")
+
 
 # ==================== 配置 / 工作日 ====================
 def _load_cfg():
@@ -106,6 +113,7 @@ def _load_state():
         ("last_device_remind_date", "_last_device_remind_date"),
         ("last_device_check_date", "_last_device_check_date"),
         ("last_eod_alert_date", "_last_eod_alert_date"),
+        ("last_exceed_notify_date", "_last_exceed_notify_date"),
     ):
         v = st.get(key)
         if not v:
@@ -148,6 +156,7 @@ def _save_state():
             "photo_ok_nos": _photo_ok_nos,
             "last_order_run": _last_order_run,
             "order_reminded_nos": _order_reminded_nos,
+            "last_exceed_notify_date": _last_exceed_notify_date.isoformat() if _last_exceed_notify_date else None,
         }
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump(st, f, ensure_ascii=False, indent=2)
@@ -555,6 +564,90 @@ def _date_md(val):
         return s[5:13] if len(s) >= 13 else s
 
 
+def _to_date(val):
+    """日期值转 date：支持毫秒时间戳、"YYYY-MM-DD[ HH:MM:SS[.0]]"、ISO 串；失败返回 None。"""
+    s = str(val or "").strip()
+    try:
+        return datetime.datetime.fromtimestamp(int(float(s)) / 1000).date()
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.datetime.strptime(s[:19], fmt).date()
+        except Exception:
+            continue
+    return None
+
+
+_NUM = r"[-+]?\d+(?:\.\d+)?"
+
+
+def _parse_limit(s):
+    """standardVal（如 "≤50"/"≥5"/"10~20"）解析成限值结构；解析不了返回 None。
+    ('max', v, strict)：上限型，report>v（strict 时 >=v）即超标；
+    ('min', v, strict)：下限型，report<v（strict 时 <=v）即超标；
+    ('range', lo, hi)：区间型，区间外即超标。
+    ponytail: 纯数字按上限型处理（限值未带比较符时的假设）。"""
+    t = re.sub(r"\s+", "", str(s or ""))
+    m = re.fullmatch(rf"({_NUM})[~～\-–—]({_NUM})", t)
+    if m:
+        return ("range", float(m.group(1)), float(m.group(2)))
+    m = re.match(rf"^([≤≦<])=?({_NUM})", t)
+    if m:
+        return ("max", float(m.group(2)), m.group(1) == "<")
+    m = re.match(rf"^([≥≧>])=?({_NUM})", t)
+    if m:
+        return ("min", float(m.group(2)), m.group(1) == ">")
+    m = re.match(rf"^({_NUM})\D*$", t)
+    if m:
+        return ("max", float(m.group(1)), False)
+    return None
+
+
+def _parse_report_val(s):
+    """reportVal 取第一个数字（"506"/"0.03mg/kg"/"<0.01"）；非数值（"N.D."等）→ None。"""
+    m = re.search(_NUM, str(s or ""))
+    return float(m.group()) if m else None
+
+
+def _is_exceed(limit, rv):
+    """数值交叉核对：rv 为 None（非数值结果）或限值解析失败 → 不超标。"""
+    if limit is None or rv is None:
+        return False
+    if limit[0] == "max":
+        return rv >= limit[1] if limit[2] else rv > limit[1]
+    if limit[0] == "min":
+        return rv <= limit[1] if limit[2] else rv < limit[1]
+    return rv < limit[1] or rv > limit[2]
+
+
+def _exceed_selftest():
+    """超标数值交叉核对的自检断言（--selfcheck）。"""
+    assert _parse_report_val("506") == 506
+    assert _parse_report_val("N.D.") is None
+    assert _parse_report_val("<0.01") == 0.01
+    assert _parse_report_val("0.03mg/kg") == 0.03
+    assert _parse_limit("≤50") == ("max", 50.0, False)
+    assert _parse_limit("<50") == ("max", 50.0, True)
+    assert _parse_limit("≥5") == ("min", 5.0, False)
+    assert _parse_limit("10~20") == ("range", 10.0, 20.0)
+    assert _parse_limit("10-20") == ("range", 10.0, 20.0)
+    assert _parse_limit("50 g/L") == ("max", 50.0, False)
+    assert _parse_limit("未检出") is None
+    assert _is_exceed(_parse_limit("≤50"), 506) is True
+    assert _is_exceed(_parse_limit("≤50"), 50) is False
+    assert _is_exceed(_parse_limit("<50"), 50) is True
+    assert _is_exceed(_parse_limit("≥5"), 3) is True
+    assert _is_exceed(_parse_limit("≥5"), 5) is False
+    assert _is_exceed(_parse_limit("10~20"), 21) is True
+    assert _is_exceed(_parse_limit("10~20"), 10) is False
+    assert _is_exceed(_parse_limit("≤50"), None) is False
+    assert _to_date(1796176800000) is not None
+    assert _to_date("2026-11-17 17:16:05") == datetime.date(2026, 11, 17)
+    assert _to_date("garbage") is None
+    print("exceed selfcheck OK")
+
+
 def _fetch_order_audits(system, cfg):
     """查受理日期在上一工作日~今天、16143项目（消费品实验室）、结果未审核的
     明细行（resultCheckIn/pageAuditAll，按 检测单×项目 一行），按检测单号分组：
@@ -588,6 +681,192 @@ def _fetch_order_audits(system, cfg):
             break
         page += 1
     return groups
+
+
+def _fetch_exceed_records(system, orgs):
+    """查上周（结果审核日期 auditTime 周一~周日）在指定实验室的超标明细
+    （statisticalAnalysis/pageCustomQueryStatistics，自定义查询「项目超标查询」，
+    LIMS 方定制、须用查询属主账号会话——服务端已按超标过滤，返回行即超标行）。
+
+    ⚠️ 2026-12-09 实测：query.orgName 传具体实验室名只会返回消费品数据（SQL 的
+    org 过滤没接对值），传 **空串=全部实验室**（含食品接触材料/日化等）。
+    故固定 orgName=""，客户端按 decideProjectOrgName ∈ orgs + auditTime ∈ 上周 过滤。
+    返回 (exceed_rows, disagreements, skipped)：
+      exceed_rows   超标行（归一化：顶层 checkInTime/standardVal/reportVal/meteringUnit
+                    + nested sampleProject，下游不用改）
+      disagreements [(row, reason)] 数值交叉核对对不上的行（仅干跑打印）
+      skipped       auditTime 解析失败且被跳过的行数"""
+    base = system.base_url
+    url = f"{base}/detectionManager/manager/statisticalAnalysis/pageCustomQueryStatistics"
+    headers = {"Referer": f"{base}/web/customQuery.html?menuId=621"}  # 自定义查询页
+    today = datetime.date.today()
+    lw_monday = today - datetime.timedelta(days=today.weekday() + 7)  # 上周一
+    lw_sunday = lw_monday + datetime.timedelta(days=6)                # 上周日
+    query = {
+        "acceptStartTime": "", "acceptEndTime": "",
+        "checkInStartTime": "", "checkInEndTime": "",
+        "auditStartTime": lw_monday.isoformat(), "auditEndTime": lw_sunday.isoformat(),
+        "orgName": "",
+    }
+    exceed, disagreements, skipped = [], [], 0
+    seen = set()
+    page = 1
+    while page <= 50:
+        params = {
+            "_search": "false", "nd": str(int(time.time() * 1000)),
+            "pageSize": 200, "pageNo": page, "sidx": "", "sord": "asc",
+            "query": json.dumps(query, ensure_ascii=False),
+            "name": "自定义查询", "deputyName": "项目超标查询",
+            "pid": system.current_pid or "", "pname": system.current_real_name or "",
+            "loginId": system.current_pid or "",
+        }
+        resp = system.session.get(url, params=params, headers=headers, timeout=60)
+        rd = (resp.json() or {}).get("resultData") or {}
+        for r in rd.get("voList", []) or []:
+            org = str(r.get("decideProjectOrgName") or "")
+            if org not in orgs:
+                continue
+            d = _to_date(r.get("auditTime"))
+            if d is None or not (lw_monday <= d <= lw_sunday):
+                if d is None:
+                    skipped += 1
+                continue
+            key = (str(r.get("no")), org)  # 同一编号（单号+小号）多个超标项目只保留一条
+            if key in seen:
+                continue
+            seen.add(key)
+            row = {
+                "checkInTime": r.get("checkInTime"),
+                "standardVal": r.get("standardVal"),
+                "reportVal": r.get("reportVal"),
+                "meteringUnit": r.get("meteringUnitName"),
+                "sampleProject": {
+                    "detectionNo": r.get("no"),
+                    "sampleName": r.get("name"),
+                    "detectionProjectName": r.get("projectName"),
+                    "decideProjectOrgName": org,
+                    "sampleSmallNo": "",
+                    "standardNo": r.get("standardNo"),
+                },
+            }
+            exceed.append(row)
+            if not _is_exceed(_parse_limit(r.get("standardVal")),
+                              _parse_report_val(r.get("reportVal"))):
+                disagreements.append(
+                    (row, f"服务端判超标但数值核对不出（{r.get('reportVal')} vs {r.get('standardVal')}）"))
+        if page == 50 and rd.get("hasNext"):
+            print(f"{_DINGTALK_LOG} 超标周报：翻页达上限50页仍未取完，结果可能不完整")
+        if not rd.get("hasNext", False):
+            break
+        page += 1
+    exceed.sort(key=lambda x: (str(x.get("sampleProject", {}).get("decideProjectOrgName") or ""),
+                               str(x.get("checkInTime") or "")))
+    return exceed, disagreements, skipped
+
+
+def _build_exceed_md(rows, period, total=None, batch_tag=None):
+    """超标周报 markdown：按实验室分组，每条超标记录一行「序号. 单号」。
+    period 为审核日期范围串；total/batch_tag 用于分批发送时标注总条数与批次。"""
+    groups = {}
+    for it in rows:
+        sp = it.get("sampleProject") if isinstance(it.get("sampleProject"), dict) else {}
+        groups.setdefault(str(sp.get("decideProjectOrgName") or "未知实验室"), []).append((sp, it))
+    n = len(rows)
+    title = f"🧪 检测结果超标周报（{period}，{total or n}条）"
+    head = f"**{period}**（审核日期）\n\n检测结果超标 **{total or n}** 条"
+    if batch_tag:
+        head += f"（{batch_tag}，本批 {n} 条）"
+    lines = [head + "：", ""]
+    for org in sorted(groups):
+        lines.append(f"**【{org}】{len(groups[org])} 条**")
+        for i, (sp, _it) in enumerate(sorted(groups[org],
+                                             key=lambda x: str(x[1].get("checkInTime") or "")), 1):
+            lines.append(f"{i}. {sp.get('detectionNo') or ''}")
+        lines.append("")
+    return title, "\n".join(lines)
+
+
+def probe_exceed():
+    """只读探测 pageAuditAll：字段键集合、org/reportStatusColor 分布、checkInTime/
+    standardVal/reportVal 形态、日期参数语义（受理 vs 登记）、auditStatus 取值效果。
+    不发钉钉、不写状态。"""
+    from collections import Counter
+    cfg = _load_cfg()
+    system = _acquire_system(cfg)
+    if not system:
+        print(f"{_DINGTALK_LOG} 无可用 LIMS 会话，探测中止")
+        return
+    base = system.base_url
+    url = f"{base}/detectionManager/manager/resultCheckIn/pageAuditAll"
+    headers = {"Referer": f"{base}/web/detectionResultAuditListMgt.html?menuId=43"}
+    today = datetime.date.today()
+    this_first = today.replace(day=1)
+    lm_first = (this_first - datetime.timedelta(days=1)).replace(day=1)
+
+    def _query(accept_start, accept_end, extra=None, pages=2):
+        rows, rd, page = [], {}, 1
+        while page <= pages:
+            params = {
+                "_search": "false", "nd": str(int(time.time() * 1000)),
+                "pageSize": 200, "pageNo": page, "sidx": "", "sord": "asc",
+                "acceptStartDate": accept_start.isoformat(),
+                "acceptEndDate": accept_end.isoformat(),
+                "pid": system.current_pid or "", "pname": system.current_real_name or "",
+                "loginId": system.current_pid or "",
+            }
+            params.update(extra or {})
+            t0 = time.time()
+            resp = system.session.get(url, params=params, headers=headers, timeout=90)
+            rd = (resp.json() or {}).get("resultData") or {}
+            print(f"  [query] accept {accept_start}~{accept_end} extra={extra or '-'} "
+                  f"pageNo={page} 耗时={time.time() - t0:.1f}s totalCount={rd.get('totalCount')}")
+            rows.extend(rd.get("voList", []) or [])
+            if not rd.get("hasNext", False):
+                break
+            page += 1
+        return rows, rd
+
+    def _sp(it):
+        return it.get("sampleProject") if isinstance(it.get("sampleProject"), dict) else {}
+
+    def _date_span(rr, get_val):
+        ds = sorted({d.isoformat() for d in (_to_date(get_val(it)) for it in rr) if d})
+        return f"{ds[0]} ~ {ds[-1]}" if ds else "(无)"
+
+    wide_start = (lm_first - datetime.timedelta(days=31)).replace(day=1)
+    rows, rd = _query(wide_start, today)
+    print(f"\n===== 探测1 宽窗口 accept {wide_start}~{today} 前2页 =====")
+    print(f"totalCount={rd.get('totalCount')} 本批行数={len(rows)}")
+    if rows:
+        print(f"顶层键({len(rows[0])}): {','.join(sorted(rows[0].keys()))}")
+        sp0 = _sp(rows[0])
+        print(f"sampleProject键({len(sp0)}): {','.join(sorted(sp0.keys()))}")
+    print(f"decideProjectOrgName 分布: {dict(Counter(str(_sp(it).get('decideProjectOrgName') or '?') for it in rows))}")
+    print(f"reportStatusColor 分布: {dict(Counter(str(_sp(it).get('reportStatusColor') or '?') for it in rows))}")
+    print("行样本(前10，仅关键字段):")
+    for it in rows[:10]:
+        sp = _sp(it)
+        print(f"  checkInTime={it.get('checkInTime')!r} standardVal={it.get('standardVal')!r} "
+              f"reportVal={it.get('reportVal')!r} unit={it.get('meteringUnit')!r} "
+              f"RED={sp.get('reportStatusColor')!r} statusColor={sp.get('statusColor')!r} "
+              f"org={sp.get('decideProjectOrgName')!r} orgId={sp.get('decideProjectOrgId')!r} "
+              f"no={sp.get('detectionNo')!r} acceptTime={sp.get('acceptTime')!r}")
+    print(f"standardVal 样本(40): {[str(it.get('standardVal')) for it in rows[:40]]}")
+    print(f"reportVal 样本(40): {[str(it.get('reportVal')) for it in rows[:40]]}")
+
+    narrow_start = today - datetime.timedelta(days=7)
+    rows2, _ = _query(narrow_start, today)
+    print(f"\n===== 探测2 窄窗口 accept {narrow_start}~{today}（{len(rows2)}行）日期参数语义 =====")
+    print(f"  checkInTime 范围: {_date_span(rows2, lambda it: it.get('checkInTime'))}")
+    print(f"  acceptTime 范围:  {_date_span(rows2, lambda it: _sp(it).get('acceptTime'))}")
+    print("  → 若 acceptTime 范围≈窄窗口而 checkInTime 更宽，则日期参数=受理日期（生产已按宽窗口+客户端过滤）")
+
+    print("\n===== 探测3 auditStatus 参数对比（近7天窗口 totalCount） =====")
+    for label, extra in (("不传", None),
+                         ("CHECK_UNREVIEWED", {"auditStatus": "CHECK_UNREVIEWED"}),
+                         ("AUDIT_SUCCESS", {"auditStatus": "AUDIT_SUCCESS"})):
+        _, rd3 = _query(narrow_start, today, extra=extra, pages=1)
+        print(f"  auditStatus={label}: totalCount={rd3.get('totalCount')}")
 
 
 def _type_label(order):
@@ -1132,9 +1411,77 @@ def run_order_remind():
     _save_state()
 
 
+def run_exceed_remind(dry_run=False):
+    """超标周报：查上周（结果审核日期周一~周日）、指定实验室的超标记录
+    （自定义查询「项目超标查询」，服务端已过滤）并发周报。
+    无超标静默标记完成；发送失败不标记，窗口内自动重试。
+    dry_run=True 只打印消息与数值交叉核对分歧，不发送不写状态。"""
+    global _last_exceed_notify_date
+    cfg = _load_cfg()
+    ex = cfg.get("lims_exceed_remind") or {}
+    if not dry_run and not (ex.get("webhook") and ex.get("secret")):
+        print(f"{_DINGTALK_LOG} lims_exceed_remind webhook/secret 未配置，跳过超标周报")
+        return
+    orgs = set(ex.get("orgs") or _EXCEED_ORGS_DEFAULT)
+    today = datetime.date.today()
+    lw_monday = today - datetime.timedelta(days=today.weekday() + 7)
+    lw_sunday = lw_monday + datetime.timedelta(days=6)
+    period = f"{lw_monday.isoformat()}~{lw_sunday.isoformat()}"
+
+    # 自定义查询「项目超标查询」挂在查询创建者账号名下（2026-12-09 实测：其他账号
+    # 查不到该定义，服务端落回固定结果集、所有筛选参数被忽略），必须用 ocr_account
+    # （=查询属主 cym）的会话查询。
+    acc = cfg.get("ocr_account") or {}
+    if not (acc.get("username") and acc.get("password")):
+        print(f"{_DINGTALK_LOG} ocr_account 未配置，超标周报取不到查询属主会话，跳过（不标记，下轮重试）")
+        return
+    system = _acquire_system_for(cfg, acc["username"], acc["password"])
+    if not system:
+        print(f"{_DINGTALK_LOG} 无法取得 {acc['username']} 的 LIMS 会话，跳过超标周报（不标记，下轮重试）")
+        return
+    try:
+        exceed, disagreements, skipped = _fetch_exceed_records(system, orgs)
+    except Exception as e:
+        print(f"{_DINGTALK_LOG} 超标周报查询失败（不标记，下轮重试）: {e}")
+        return
+    if skipped:
+        print(f"{_DINGTALK_LOG} 超标周报：{skipped} 行 auditTime 解析失败被跳过")
+    for row, reason in disagreements:
+        sp = row.get("sampleProject") if isinstance(row.get("sampleProject"), dict) else {}
+        print(f"{_DINGTALK_LOG} 超标周报交叉核对分歧: {sp.get('detectionNo')} "
+              f"{sp.get('detectionProjectName')} - {reason}")
+    if not exceed:
+        print(f"{_DINGTALK_LOG} 上周无超标数据，不发送")
+        if not dry_run:
+            _last_exceed_notify_date = today
+            _save_state()
+        return
+    title, md = _build_exceed_md(exceed, period)
+    if dry_run:
+        print(f"===== 干跑：{title} =====")
+        print(md)
+        print(f"===== 干跑结束（未发送、未写状态；交叉核对分歧 {len(disagreements)} 条见上方日志）=====")
+        return
+    # 分批发送（每批50行，防超钉钉单条 markdown 上限）。
+    # 全部批次成功才标记完成；任一批失败不标记，窗口内自动重试时将重发全部批次。
+    total = len(exceed)
+    batch_cnt = (total + 49) // 50
+    for bi, batch in enumerate((exceed[i:i + 50] for i in range(0, total, 50)), 1):
+        tag = f"第{bi}/{batch_cnt}批" if batch_cnt > 1 else None
+        b_title, b_md = _build_exceed_md(batch, period, total=total, batch_tag=tag)
+        ok, data = send_markdown(b_title, b_md, cfg,
+                                 webhook=ex.get("webhook"), secret=ex.get("secret"))
+        print(f"{_DINGTALK_LOG} 超标周报({len(batch)}条，{tag or '单批'})发送，{'成功' if ok else '失败'}: {data}")
+        if not ok:
+            return  # 未标记，窗口内自动重试
+    _last_exceed_notify_date = today
+    _save_state()
+
+
 def _worker():
     global _last_attempt_dt, _last_excel_attempt_dt, _last_device_attempt_dt
     global _last_inventory_attempt_dt, _last_photo_attempt_dt, _last_order_attempt_dt
+    global _last_exceed_attempt_dt
     print(f"{_DINGTALK_LOG} 调度线程已启动")
     while _flag:
         try:
@@ -1254,6 +1601,23 @@ def _worker():
                         and o_retry_ok):
                     _last_order_attempt_dt = now
                     run_order_remind()
+
+            # ===== 超标周报（专用机器人，与上述支线独立）：
+            #   每周三 [9,11)（周三遇节假日顺延到下一个工作日）查上周结果审核日期
+            #   （周一~周日）的超标记录并发周报。enabled 默认 False：格式确认后开启。
+            ex = cfg.get("lims_exceed_remind") or {}
+            if ex.get("enabled", False):
+                ex_wed = today - datetime.timedelta(days=today.weekday() - 2)  # 本周三
+                ex_target = ex_wed if is_workday(ex_wed, cfg) else next_workday(ex_wed, cfg)
+                ex_retry_ok = (_last_exceed_attempt_dt is None
+                               or (now - _last_exceed_attempt_dt).total_seconds()
+                               >= retry_min * 60)
+                ex_start = now.replace(hour=9, minute=0, second=0, microsecond=0)
+                ex_end = now.replace(hour=11, minute=0, second=0, microsecond=0)
+                if (today == ex_target and ex_start <= now <= ex_end
+                        and _last_exceed_notify_date != today and ex_retry_ok):
+                    _last_exceed_attempt_dt = now
+                    run_exceed_remind()
         except Exception as e:
             print(f"{_DINGTALK_LOG} 调度异常: {e}")
         time.sleep(60)
@@ -1270,6 +1634,47 @@ def start():
     _thread.start()
 
 
+def _acquire_system_for(cfg, username, password):
+    """取【指定账号】的可用会话：内存 → 磁盘该账号 session 文件 → OCR 登录；无则 None。
+
+    与 _acquire_system 的区别：_acquire_system 用任意账号（复用谁是谁）；
+    本函数必须是指定账号——超标周报用的自定义查询「项目超标查询」挂在查询创建者
+    （ocr_account=cym）名下，其他账号查不到该定义，服务端会落回固定结果集
+    （2026-12-09 实测：dr→133 行固定集，cym→28 行正确过滤）。"""
+    lh = _get_lh()
+    RemoteSystem = lh.RemoteSystem
+    # 1) 内存中该账号的存活会话
+    for sys_ in list(lh.user_systems.values()):
+        if getattr(sys_, "current_user", None) == username:
+            try:
+                if sys_.verify_session():
+                    return sys_
+            except Exception:
+                continue
+    # 2) 磁盘该账号 session 文件
+    sess_dir = getattr(lh, "SESSION_DIR", ".")
+    sess_file = os.path.join(sess_dir, f"session_{username}.json")
+    if os.path.exists(sess_file):
+        sys_ = RemoteSystem("dt_" + username)
+        sys_.current_user = username
+        try:
+            if sys_.load_session() and sys_.verify_session():
+                print(f"{_DINGTALK_LOG} 复用磁盘会话: {username}")
+                return sys_
+        except Exception:
+            pass
+    # 3) OCR 登录
+    if username and password:
+        try:
+            res = lims_auto_login.auto_login(username, password)
+            if res:
+                print(f"{_DINGTALK_LOG} OCR 登录成功（{res.current_real_name}）")
+                return res
+        except Exception as e:
+            print(f"{_DINGTALK_LOG} OCR 登录异常: {e}")
+    return None
+
+
 # ==================== 手动 / 测试入口 ====================
 if __name__ == "__main__":
     import argparse
@@ -1281,12 +1686,18 @@ if __name__ == "__main__":
     ap.add_argument("--run-inventory-now", action="store_true", help="立即执行一次样品入库提醒查询+发送")
     ap.add_argument("--run-photo-now", action="store_true", help="立即执行一次制样照片提醒查询+发送")
     ap.add_argument("--run-order-now", action="store_true", help="立即执行一次16143项目下单提醒查询+发送")
+    ap.add_argument("--probe-exceed", action="store_true", help="只读探测 pageAuditAll 字段/分布/日期参数语义（不发钉钉不写状态）")
+    ap.add_argument("--run-exceed-now", action="store_true", help="超标周报干跑：采集+打印消息与交叉核对分歧，不发送不写状态")
+    ap.add_argument("--run-exceed-send", action="store_true", help="超标周报真实发送（webhook/secret 必填；成功后写判重键）")
+    ap.add_argument("--selfcheck", action="store_true", help="超标数值交叉核对自检断言")
     ap.add_argument("--test-send", action="store_true", help="发送一条测试消息验证加签通道")
     ap.add_argument("--test-ocr", action="store_true", help="强制走 OCR 登录并验证查询（不发钉钉、不写状态）")
     ap.add_argument("--check-workday", action="store_true", help="打印今天/下一工作日/Excel月度提醒目标日")
     args = ap.parse_args()
 
-    if args.check_workday:
+    if args.selfcheck:
+        _exceed_selftest()
+    elif args.check_workday:
         cfg = _load_cfg()
         t = datetime.date.today()
         ee = cfg.get("excel_expiry") or {}
@@ -1296,6 +1707,11 @@ if __name__ == "__main__":
         print(f"设备使用率 26号后第1个工作日={_nth_workday_after_26(t.year, t.month, 1, cfg)} "
               f"第2个工作日={_nth_workday_after_26(t.year, t.month, 2, cfg)} "
               f"本期={_device_period(t)}")
+        ex_mon = t - datetime.timedelta(days=t.weekday())
+        ex_wed = ex_mon + datetime.timedelta(days=2)
+        ex_target = ex_wed if is_workday(ex_wed, cfg) else next_workday(ex_wed, cfg)
+        print(f"超标周报 本周触发日={ex_target}（窗口09:00-11:00）"
+              f" 上周审核范围={ex_mon - datetime.timedelta(days=7)}~{ex_mon - datetime.timedelta(days=1)}")
     elif args.test_send:
         ok, data = send_markdown("测试-标液提醒通道", "✅ 钉钉标液提醒通道测试成功。")
         print(f"test-send -> ok={ok} data={data}")
@@ -1345,5 +1761,12 @@ if __name__ == "__main__":
     elif args.run_order_now:
         _load_state()  # 手动跑也要恢复已提醒单号，否则重复发送
         run_order_remind()
+    elif args.probe_exceed:
+        probe_exceed()
+    elif args.run_exceed_now:
+        run_exceed_remind(dry_run=True)
+    elif args.run_exceed_send:
+        _load_state()  # 手动真发先恢复状态，避免 _save_state 抹掉其他支线的判重键
+        run_exceed_remind(dry_run=False)
     else:
         ap.print_help()
