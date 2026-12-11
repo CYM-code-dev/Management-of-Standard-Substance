@@ -3657,14 +3657,19 @@ def _extract_crm_from_chain(matched):
     """从溯源链提取 A 级标准物质(CRM)：controlledNo(CK-CG号)、名称、纯度。
     lift 自 _trace_to_a（4565-4631）的 detailList 挖掘逻辑。返回 dict 或 None。"""
     for r in matched:
+        detail_list = r.get('_detail_list') or []
         if r.get('level') == 'D':
-            continue
+            # A→D直配:D自身detailList即带A源信息;混源时只认含A源行的记录(与_trace_to_a保持一致)
+            detail_list = [dl for dl in detail_list
+                           if str(dl.get('originalCode', '')).strip().startswith('A-')]
+            if not detail_list:
+                continue
         if not str(r.get('original_code') or '').strip().startswith('A-'):
             continue
         a_name = str(r.get('parent_name') or '').strip()
         a_controlled_no = ''
         a_concentration = ''  # A 级纯度，如 "99.5(%)"（见 1473/2562 行 originalConcentration 约定）
-        for dl in (r.get('_detail_list') or []):
+        for dl in detail_list:
             dl_name = str(dl.get('originalName', '')).strip()
             dl_no = str(dl.get('originalNo', '')).strip()
             lines = [l.strip() for l in dl_no.split('\n') if l.strip()]
@@ -3676,6 +3681,8 @@ def _extract_crm_from_chain(matched):
             if not a_controlled_no and potential_no:
                 a_controlled_no = potential_no
                 a_concentration = str(dl.get('originalConcentration', '') or '').strip()
+                if not a_name:
+                    a_name = dl_name
         if a_controlled_no or a_name:
             purity_val, purity_unit = _parse_purity(a_concentration)
             return {
@@ -5676,11 +5683,11 @@ def lims_get_verification_info():
 
         # 溯源到A获取标准物质信息
         def _trace_to_a(rec):
-            """溯源到A级祖先获取标准物质信息"""
+            """溯源到A级祖先获取标准物质信息。返回 (ancestors, note)，为空时 note 给出断点。"""
             rec_id = rec.get('id')
             rec_order = rec.get('configureOrder', '')
             if not rec_id:
-                return []
+                return [], '记录缺少id'
             try:
                 ancestors = []
                 seen = set()
@@ -5689,18 +5696,22 @@ def lims_get_verification_info():
                     '',  # 不限制日期，溯源需追溯到任意日期的A
                     '',  # 不限制配置人，溯源需跨配置人追溯
                 )
-                # 从matched中找到父级为A型的B/C级记录，从其detailList提取A级标准物质信息
+                # 从matched中找A源记录(B/C的父级为A；A→D直配的D自身detailList也带A源信息)
                 for r in matched:
+                    detail_list = r.get('_detail_list') or []
                     if r.get('level') == 'D':
-                        continue
+                        # A→D直配:D自身detailList即带A源信息;混源时只认含A源行的记录
+                        detail_list = [dl for dl in detail_list
+                                       if str(dl.get('originalCode', '')).strip().startswith('A-')]
+                        if not detail_list:
+                            continue
                     original_code = str(r.get('original_code') or '').strip()
                     if not original_code.startswith('A-'):
                         continue
-                    a_name = r.get('parent_name', '')
+                    a_name = r.get('parent_name', '')  # A→D时为空,由fallback从detailList行补名
                     # 从detailList的originalNo提取A级的controlledNo
                     a_controlled_no = ''
                     a_concentration = ''
-                    detail_list = r.get('_detail_list') or []
                     for dl in detail_list:
                         dl_name = str(dl.get('originalName', '')).strip()
                         dl_no = str(dl.get('originalNo', '')).strip()
@@ -5715,6 +5726,8 @@ def lims_get_verification_info():
                         if not a_controlled_no and potential_no:
                             a_controlled_no = potential_no
                             a_concentration = str(dl.get('originalConcentration', '')).strip()
+                            if not a_name:
+                                a_name = dl_name
                     if not a_controlled_no:
                         pass
                     a_storage_condition = str(r.get('storage_condition') or '').strip()
@@ -5738,13 +5751,17 @@ def lims_get_verification_info():
                             'storageCondition': a_storage_condition,
                             'concentration': a_concentration,
                         })
-                return ancestors
+                note = ''
+                if not ancestors:
+                    # 断点可诊断：列出链上实际溯到的层级与编号
+                    chain = '、'.join(f"{r.get('level')}:{r.get('configure_order')}" for r in matched) or '链为空'
+                    note = f"溯源链未达A级标准物质(链上: {chain})"
+                return ancestors, note
             except Exception as e:
-                pass
-                return []
+                return [], f"溯源异常: {e}"
 
-        new_info['ancestors'] = _trace_to_a(new_rec)
-        old_info['ancestors'] = _trace_to_a(old_rec)
+        new_info['ancestors'], new_info['trace_note'] = _trace_to_a(new_rec)
+        old_info['ancestors'], old_info['trace_note'] = _trace_to_a(old_rec)
 
         return jsonify({
             "success": True,

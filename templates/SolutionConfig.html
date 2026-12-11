@@ -7040,7 +7040,10 @@
         (data.new_solution.ancestors || []).forEach(a => { if (a.level === 'A' && !seen.has(a.configureOrder)) { seen.add(a.configureOrder); aItems.push(a); } });
         if (aItems.length) {
             tbody0.innerHTML = aItems.map((a, i) => '<tr><td>'+(i+1)+'</td><td><input type="text" class="form-control form-control-sm py-0 verify-t0-name" data-idx="'+i+'" value="'+bbcdEsc(a.solutionName)+'" style="font-size:0.75rem;"></td><td>'+bbcdEsc(a.controlledNo||a.configureOrder)+'</td><td>'+bbcdEsc(a.storageCondition||'')+'</td></tr>').join('');
-        } else { tbody0.innerHTML = '<tr><td colspan="4" class="text-center text-muted small">无溯源数据</td></tr>'; }
+        } else {
+            var note = (data.new_solution && data.new_solution.trace_note) ? '：' + bbcdEsc(data.new_solution.trace_note) : '';
+            tbody0.innerHTML = '<tr><td colspan="4" class="text-center text-muted small">无溯源数据' + note + '</td></tr>';
+        }
         document.getElementById('verifyConclusion').value = '合格';
         document.getElementById('verifyNotes').value = '';
     }
