@@ -9,8 +9,8 @@ from login_html import _extract_crm_from_chain
 ad = [{'level': 'D', 'original_code': 'A-25590',
        'solution_code': 'CK-CG-2026005-[0.005-1.00]-20261103', 'parent_name': '',
        '_detail_list': [
-           {'groupName': '移取体积', 'receivedQuantity': 0.0},
-           {'groupName': '定容体积', 'receivedQuantity': 0.0},
+           {'groupName': '移取体积', 'originalCode': None, 'originalName': None, 'receivedQuantity': 0.0},
+           {'groupName': '定容体积', 'originalCode': None, 'originalName': None, 'receivedQuantity': 0.0},
            {'originalCode': 'L-135971', 'originalId': 135971, 'originalName': '24种多环芳烃混标 GB/T28189',
             'originalConcentration': '100(mg/L)'}]}]
 crm = _extract_crm_from_chain(ad)

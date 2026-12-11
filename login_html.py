@@ -3660,9 +3660,13 @@ def _extract_crm_from_chain(matched):
         detail_list = r.get('_detail_list') or []
         if r.get('level') == 'D':
             # A→D直配:源行originalCode为'L-<领用id>'(旧数据'A-…'),排除B/C/D溶液源行与分组行(与_trace_to_a一致)
-            detail_list = [dl for dl in detail_list
-                           if str(dl.get('originalCode', '')).strip()
-                           and str(dl.get('originalCode', '')).strip()[:2].upper() not in ('B-', 'C-', 'D-')]
+            # (LIMS行字段可能显式null,dict.get默认值不生效,统一 or '')
+            kept = []
+            for dl in detail_list:
+                sc = str(dl.get('originalCode') or '').strip()
+                if sc and sc[:2].upper() not in ('B-', 'C-', 'D-'):
+                    kept.append(dl)
+            detail_list = kept
             if not detail_list:
                 continue
         if not str(r.get('original_code') or '').strip().startswith('A-'):
@@ -3671,17 +3675,17 @@ def _extract_crm_from_chain(matched):
         a_controlled_no = ''
         a_concentration = ''  # A 级纯度，如 "99.5(%)"（见 1473/2562 行 originalConcentration 约定）
         for dl in detail_list:
-            dl_name = str(dl.get('originalName', '')).strip()
-            dl_no = str(dl.get('originalNo', '')).strip()
+            dl_name = str(dl.get('originalName') or '').strip()
+            dl_no = str(dl.get('originalNo') or '').strip()
             lines = [l.strip() for l in dl_no.split('\n') if l.strip()]
             potential_no = lines[-1] if lines else ''
             if dl_name and a_name and dl_name == a_name:
                 a_controlled_no = potential_no
-                a_concentration = str(dl.get('originalConcentration', '') or '').strip()
+                a_concentration = str(dl.get('originalConcentration') or '').strip()
                 break
             if not a_controlled_no and (potential_no or dl_name):
                 a_controlled_no = potential_no
-                a_concentration = str(dl.get('originalConcentration', '') or '').strip()
+                a_concentration = str(dl.get('originalConcentration') or '').strip()
                 if not a_name:
                     a_name = dl_name
         if not a_controlled_no:
@@ -5708,9 +5712,13 @@ def lims_get_verification_info():
                     detail_list = r.get('_detail_list') or []
                     if r.get('level') == 'D':
                         # A→D直配:源行originalCode为'L-<领用id>'(旧数据'A-…'),排除B/C/D溶液源行与分组行
-                        detail_list = [dl for dl in detail_list
-                                       if str(dl.get('originalCode', '')).strip()
-                                       and str(dl.get('originalCode', '')).strip()[:2].upper() not in ('B-', 'C-', 'D-')]
+                        # (LIMS行字段可能显式null,dict.get默认值不生效,统一 or '')
+                        kept = []
+                        for dl in detail_list:
+                            sc = str(dl.get('originalCode') or '').strip()
+                            if sc and sc[:2].upper() not in ('B-', 'C-', 'D-'):
+                                kept.append(dl)
+                        detail_list = kept
                         if not detail_list:
                             continue
                     original_code = str(r.get('original_code') or '').strip()
@@ -5721,19 +5729,19 @@ def lims_get_verification_info():
                     a_controlled_no = ''
                     a_concentration = ''
                     for dl in detail_list:
-                        dl_name = str(dl.get('originalName', '')).strip()
-                        dl_no = str(dl.get('originalNo', '')).strip()
+                        dl_name = str(dl.get('originalName') or '').strip()
+                        dl_no = str(dl.get('originalNo') or '').strip()
                         lines = [l.strip() for l in dl_no.split('\n') if l.strip()]
                         potential_no = lines[-1] if lines else ''
                         # 优先精确匹配名称
                         if dl_name and a_name and dl_name == a_name:
                             a_controlled_no = potential_no
-                            a_concentration = str(dl.get('originalConcentration', '')).strip()
+                            a_concentration = str(dl.get('originalConcentration') or '').strip()
                             break
                         # 精确匹配失败时，取第一个有编号/名称的源行作为候选
                         if not a_controlled_no and (potential_no or dl_name):
                             a_controlled_no = potential_no
-                            a_concentration = str(dl.get('originalConcentration', '')).strip()
+                            a_concentration = str(dl.get('originalConcentration') or '').strip()
                             if not a_name:
                                 a_name = dl_name
                     if not a_controlled_no:
