@@ -3659,9 +3659,10 @@ def _extract_crm_from_chain(matched):
     for r in matched:
         detail_list = r.get('_detail_list') or []
         if r.get('level') == 'D':
-            # A→D直配:D自身detailList即带A源信息;混源时只认含A源行的记录(与_trace_to_a保持一致)
+            # A→D直配:源行originalCode为'L-<领用id>'(旧数据'A-…'),排除B/C/D溶液源行与分组行(与_trace_to_a一致)
             detail_list = [dl for dl in detail_list
-                           if str(dl.get('originalCode', '')).strip().startswith('A-')]
+                           if str(dl.get('originalCode', '')).strip()
+                           and str(dl.get('originalCode', '')).strip()[:2].upper() not in ('B-', 'C-', 'D-')]
             if not detail_list:
                 continue
         if not str(r.get('original_code') or '').strip().startswith('A-'):
@@ -3678,11 +3679,17 @@ def _extract_crm_from_chain(matched):
                 a_controlled_no = potential_no
                 a_concentration = str(dl.get('originalConcentration', '') or '').strip()
                 break
-            if not a_controlled_no and potential_no:
+            if not a_controlled_no and (potential_no or dl_name):
                 a_controlled_no = potential_no
                 a_concentration = str(dl.get('originalConcentration', '') or '').strip()
                 if not a_name:
                     a_name = dl_name
+        if not a_controlled_no:
+            # A→D行无originalNo时，从本记录solutionCode前缀取标准编号(CK-CG-2026005)
+            sc = str(r.get('solution_code') or '').strip()
+            sc_parts = sc.split('-') if sc.startswith('CK-') else []
+            if len(sc_parts) >= 3:
+                a_controlled_no = '-'.join(sc_parts[:3])
         if a_controlled_no or a_name:
             purity_val, purity_unit = _parse_purity(a_concentration)
             return {
@@ -5700,16 +5707,17 @@ def lims_get_verification_info():
                 for r in matched:
                     detail_list = r.get('_detail_list') or []
                     if r.get('level') == 'D':
-                        # A→D直配:D自身detailList即带A源信息;混源时只认含A源行的记录
+                        # A→D直配:源行originalCode为'L-<领用id>'(旧数据'A-…'),排除B/C/D溶液源行与分组行
                         detail_list = [dl for dl in detail_list
-                                       if str(dl.get('originalCode', '')).strip().startswith('A-')]
+                                       if str(dl.get('originalCode', '')).strip()
+                                       and str(dl.get('originalCode', '')).strip()[:2].upper() not in ('B-', 'C-', 'D-')]
                         if not detail_list:
                             continue
                     original_code = str(r.get('original_code') or '').strip()
                     if not original_code.startswith('A-'):
                         continue
                     a_name = r.get('parent_name', '')  # A→D时为空,由fallback从detailList行补名
-                    # 从detailList的originalNo提取A级的controlledNo
+                    # 从detailList的originalNo提取A级的controlledNo(约定末行=CK-CG号;A→D行可能无originalNo)
                     a_controlled_no = ''
                     a_concentration = ''
                     for dl in detail_list:
@@ -5722,14 +5730,18 @@ def lims_get_verification_info():
                             a_controlled_no = potential_no
                             a_concentration = str(dl.get('originalConcentration', '')).strip()
                             break
-                        # 精确匹配失败时，取第一个有CK-CG编号的行作为候选
-                        if not a_controlled_no and potential_no:
+                        # 精确匹配失败时，取第一个有编号/名称的源行作为候选
+                        if not a_controlled_no and (potential_no or dl_name):
                             a_controlled_no = potential_no
                             a_concentration = str(dl.get('originalConcentration', '')).strip()
                             if not a_name:
                                 a_name = dl_name
                     if not a_controlled_no:
-                        pass
+                        # A→D行无originalNo时，从本记录solutionCode前缀取标准编号(CK-CG-2026005)
+                        sc = str(r.get('solution_code') or '').strip()
+                        sc_parts = sc.split('-') if sc.startswith('CK-') else []
+                        if len(sc_parts) >= 3:
+                            a_controlled_no = '-'.join(sc_parts[:3])
                     a_storage_condition = str(r.get('storage_condition') or '').strip()
                     if a_controlled_no and a_controlled_no not in seen:
                         seen.add(a_controlled_no)
