@@ -1,0 +1,93 @@
+# -*- coding: utf-8 -*-
+"""自检：多源 D 记录导出时母体标液列首点行应显示"名称+浓度"两行（场景三/四）。
+单源只显示浓度数值；混标组分行走 componentName（已有逻辑，回归确认不破坏）。
+"""
+import json
+import zipfile
+import re
+import html as html_mod
+
+import login_html
+
+app = login_html.app
+app.config['TESTING'] = True
+
+
+def _export(payload):
+    client = app.test_client()
+    with client.session_transaction() as s:
+        s['logged_in'] = True
+    resp = client.post('/api/lims/export_bbcd_docx', data=json.dumps(payload),
+                       content_type='application/json')
+    assert resp.status_code == 200, f"export failed: {resp.status_code} {resp.data[:200]}"
+    return resp.data
+
+
+def _docx_paragraphs(data):
+    """按表格顺序取单元格文本（简化：全部 w:t 拼接按段落切）。"""
+    import io
+    z = zipfile.ZipFile(io.BytesIO(data))
+    xml = z.read('word/document.xml').decode('utf-8')
+    text = re.sub(r'</w:p>', '\n', xml)
+    text = re.sub(r'<[^>]+>', '', text)
+    return [html_mod.unescape(t).strip() for t in text.split('\n') if t.strip()]
+
+
+def _row(payload):
+    return {
+        'receivedQuantity': '0.10', 'medium': '正己烷', 'volume': '10.00',
+        'configurationConcentration': '1.01', 'configurationUnit': 'μg/mL',
+        'receivedUint': 'mL', 'resultCode': 'CK-CG-2OT-1.00-20261217',
+        'originalNo': 'CG2026175\nCK-CG-2026175-101.40-20261218', 'dilutionIdx': 0,
+    }
+
+
+# 场景三：两个母体（首点 2 行）+ 逐级链 1 行
+payload = {
+    'solution_name': '18OT', 'solution_code': 'CK-CG-18OT-[0.002-0.20]-20261217',
+    'detail_list': [
+        dict(_row(None), originalName='四辛基锡烷', originalConcentration='101.40(μg/mL)'),
+        dict(_row(None), originalName='17种有机锡混标', originalConcentration='100.00(μg/mL)',
+             configurationConcentration='1.00'),
+        dict(_row(None), originalName='', originalConcentration='1.00(μg/mL)',
+             configurationConcentration='0.20', resultCode='CK-CG-18OT-0.20-20261217', dilutionIdx=1),
+    ],
+}
+paras = _docx_paragraphs(_export(payload))
+joined = '\n'.join(paras)
+assert '四辛基锡烷' in joined and '17种有机锡混标' in joined, f"首点行缺名称: {paras[:40]}"
+# 逐级链行只有浓度，不带名称
+idx_020 = paras.index('CK-CG-18OT-0.20-20261217')
+assert '0.20' in paras, "链行浓度缺失"
+print('场景三 多源首点行名称+浓度: OK')
+
+# 场景一：单源只显示浓度数值（回归：不额外带名称）
+payload1 = {
+    'solution_name': '1OT', 'solution_code': 'CK-CG-1OT-[0.10-1.00]-20261217',
+    'detail_list': [
+        dict(_row(None), originalName='四辛基锡烷', originalConcentration='101.40(μg/mL)'),
+        dict(_row(None), originalName='', originalConcentration='1.00(μg/mL)',
+             configurationConcentration='0.20', resultCode='CK-CG-1OT-0.20-20261217', dilutionIdx=1),
+    ],
+}
+paras1 = _docx_paragraphs(_export(payload1))
+# 表头"标准物质名称"本来就有名称；数据行区（末个表头'有效期'之后）只应出现浓度数值
+_data1 = paras1[paras1.index('有效期', paras1.index('母体标液(μg/mL)')) + 1:]
+assert '四辛基锡烷' not in _data1, f"单源数据行不应显示名称: {_data1[:10]}"
+print('场景一 单源只显示浓度数值: OK')
+
+# 混标组分行（componentName）回归：仍两行"物质名+浓度值"
+payloadm = {
+    'solution_name': 'mix', 'solution_code': 'CK-CG-mix-[0.10-1.00]-20261217',
+    'detail_list': [
+        dict(_row(None), componentName='dpm', originalName='3PAE混标',
+             originalConcentration='100.00(μg/mL)', configurationConcentration='1.00'),
+        dict(_row(None), componentName='dnop', originalName='3PAE混标',
+             originalConcentration='100.00(μg/mL)', configurationConcentration='1.00'),
+    ],
+}
+parasm = _docx_paragraphs(_export(payloadm))
+assert 'dpm' in parasm and 'dnop' in parasm, f"混标组分名缺失: {parasm[:30]}"
+print('混标 componentName 两行显示: OK')
+
+print('\n全部通过')

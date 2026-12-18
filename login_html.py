@@ -4973,9 +4973,15 @@ def lims_export_bbcd_docx():
     # （组分行两行"物质名+浓度值"；混标混合导出时普通源行也带源名，正文行与浓度表一一对应）
     _mix_mode = any(rv['comp_name'] for rv in row_values)
     _item_rows = [rv for rv in row_values if not (is_working and rv['dilutionIdx'] > 0)]
+    # 多源首点行（场景三/四、B→C 多源）：母体标液列"名称+浓度"两行，逐级链行只显示浓度
+    # （单源/单瓶混标保持只显示浓度数值，见配制记录导出规则总结.md 4.2）
+    _first_pt = [rv for rv in row_values if rv['dilutionIdx'] == 0]
     if _mix_mode:
         for _rv in _item_rows:
             _rv['conc_name'] = _rv['comp_name'] or _rv['name'] or ''
+    elif len(_first_pt) > 1:
+        for _rv in _first_pt:
+            _rv['conc_name'] = _rv['name'] or ''
     elif len(_item_rows) > 5:
         for _k, _rv in enumerate(_item_rows):
             _rv['conc_val'] = f'{_circled(_k + 1)}{_rv["conc_val"]}'
