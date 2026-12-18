@@ -4833,6 +4833,13 @@ def lims_export_bbcd_docx():
     if not top_items and detail_list:
         top_items = [detail_list[0]]
 
+    # 合并导出：某祖先行的母体编号若已被链内另一行的配制结果产出（如 101.40 由 1014 配得），
+    # 该行是链内中间产物，不计入表头标准品（名称+编号一并对齐剔除），只保留根源
+    _produced = {str(it.get('resultCode') or '').strip() for it in detail_list
+                 if it.get('dilutionIdx', 0) < 0}
+    top_items = [it for it in top_items
+                 if (it.get('originalNo', '') or '').split('\n')[-1].strip() not in _produced]
+
     # Header name
     source_names = []
     for item in top_items:

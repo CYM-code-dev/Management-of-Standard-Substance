@@ -117,4 +117,31 @@ assert '四辛基锡烷' in _data and '17种有机锡混标' in _data, f"祖先�
 assert '18OT' not in _data, f"自身名泄漏到母体标液列: {_data[:16]}"
 print('合并导出祖先行名称+浓度、自身名不泄漏: OK')
 
+# 场景五(合并导出链内中间产物)：祖先链 B(1014)→C(101.40) 与 17种 并存时，
+# 表头编号应只列根源 [1014, 100.00]，中间产物 101.40 不列
+rowB = {'medium': '正己烷', 'configurationUnit': 'μg/mL', 'receivedUint': 'mL'}
+payloadh = {
+    'solution_name': '18OT', 'solution_code': 'CK-CG-18OT-[0.002-0.20]-20261217',
+    'is_merged_export': True,
+    'detail_list': [
+        dict(rowB, dilutionIdx=-1, originalName='四辛基锡烷', originalConcentration='1014(μg/mL)',
+             originalNo='CG2026175\nCK-CG-2026175-1014-20261217',
+             resultCode='CK-CG-2026175-101.40-20261218'),
+        dict(rowB, dilutionIdx=-1, originalName='四辛基锡烷', originalConcentration='101.40(μg/mL)',
+             originalNo='CG2026175\nCK-CG-2026175-101.40-20261218',
+             resultCode='CK-CG-2OT-1.00-20261217'),
+        dict(rowB, dilutionIdx=-1, originalName='17种有机锡混标', originalConcentration='100.00(μg/mL)',
+             originalNo='CG2026147\nCK-CG-2026147-100.00-20260610',
+             resultCode='CK-CG-2OT-1.00-20261217'),
+        dict(rowB, dilutionIdx=0, originalName='18OT', originalConcentration='1.00(μg/mL)',
+             originalNo='', resultCode='CK-CG-18OT-0.20-20261217'),
+    ],
+}
+parash = _docx_paragraphs(_export(payloadh))
+_hdr = parash[:parash.index('母体标液(μg/mL)')]
+assert any(p.startswith('CK-CG-2026175-1014-20261217') for p in _hdr), '表头缺根源编号 1014'
+assert any(p.startswith('CK-CG-2026147-100.00-20260610') for p in _hdr), '表头缺根源编号 100.00'
+assert not any('101.40' in p for p in _hdr), '中间产物 101.40 不应列入表头'
+print('合并导出表头剔除链内中间产物: OK')
+
 print('\n全部通过')
