@@ -4694,6 +4694,7 @@ def lims_export_bbcd_docx():
             _dbg.write(json.dumps({
                 't': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                 'code': p.get('solution_code'),
+                'sol_name': p.get('solution_name'),
                 'merged': p.get('is_merged_export', False),
                 'rows': [{'di': r.get('dilutionIdx'), 'name': r.get('originalName'), 'comp': r.get('componentName')}
                          for r in p.get('detail_list', [])],
@@ -4984,6 +4985,13 @@ def lims_export_bbcd_docx():
     # 混标导出（payload 带 componentName）：不用带圈序号——浓度表无编号可对应，直接显示物质名称
     # （组分行两行"物质名+浓度值"；混标混合导出时普通源行也带源名，正文行与浓度表一一对应）
     _mix_mode = any(rv['comp_name'] for rv in row_values)
+    # 合并导出祖先行（di<0）：名称在源记录里真实存在（如"四辛基锡烷"），带"名称+浓度"显示。
+    # 排除恢复逻辑回退成"本记录自身名"的行（那不是母体名）；di=0 单行/链行仍只显示数值
+    _self_name = str(solution_name or '').strip()
+    for _rv in row_values:
+        _nm = str(_rv['name'] or '').strip()
+        if _rv['dilutionIdx'] < 0 and _nm and _nm != _self_name:
+            _rv['conc_name'] = _nm
     _item_rows = [rv for rv in row_values if not (is_working and rv['dilutionIdx'] > 0)]
     # 多源首点行（场景三/四、B→C 多源）：母体标液列"名称+浓度"两行，逐级链行只显示浓度
     # （单源/单瓶混标保持只显示浓度数值，见配制记录导出规则总结.md 4.2）

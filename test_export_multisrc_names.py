@@ -90,4 +90,31 @@ parasm = _docx_paragraphs(_export(payloadm))
 assert 'dpm' in parasm and 'dnop' in parasm, f"混标组分名缺失: {parasm[:30]}"
 print('混标 componentName 两行显示: OK')
 
+# 场景四(合并导出)：di=-1 祖先行带真实名称 → 名称+浓度；di=0 单行(名称=溶液自身名，恢复回退泄漏) → 只显示数值
+rowA = {'receivedQuantity': '0.40', 'medium': '正己烷', 'volume': '2.00',
+        'configurationConcentration': '0.20', 'configurationUnit': 'μg/mL',
+        'receivedUint': 'mL', 'resultCode': 'CK-CG-18OT-0.20-20261217', 'dilutionIdx': 1}
+payloadg = {
+    'solution_name': '18OT', 'solution_code': 'CK-CG-18OT-[0.002-0.20]-20261217',
+    'is_merged_export': True,
+    'detail_list': [
+        dict(rowA, dilutionIdx=-1, originalName='四辛基锡烷', originalConcentration='101.40(μg/mL)',
+             receivedQuantity='0.10', volume='10.00', configurationConcentration='1.01',
+             resultCode='CK-CG-2OT-1.00-20261217'),
+        dict(rowA, dilutionIdx=-1, originalName='17种有机锡混标', originalConcentration='100.00(μg/mL)',
+             receivedQuantity='1.00', volume='10.00', configurationConcentration='10.00',
+             resultCode='CK-CG-2OT-1.00-20261217'),
+        dict(rowA, dilutionIdx=0, originalName='18OT', originalConcentration='1.00(μg/mL)',
+             configurationConcentration='0.20'),
+        dict(rowA, dilutionIdx=1, originalName='', originalConcentration='0.20(μg/mL)',
+             configurationConcentration='0.10', resultCode='CK-CG-18OT-0.10-20261217'),
+    ],
+}
+parasg = _docx_paragraphs(_export(payloadg))
+_data = parasg[parasg.index('有效期', parasg.index('母体标液(μg/mL)')) + 1:]
+assert '四辛基锡烷' in _data and '17种有机锡混标' in _data, f"祖先行缺名称: {_data[:16]}"
+# 泄漏自身名不应出现（18OT 不是母体名）；链行只有数值
+assert '18OT' not in _data, f"自身名泄漏到母体标液列: {_data[:16]}"
+print('合并导出祖先行名称+浓度、自身名不泄漏: OK')
+
 print('\n全部通过')
