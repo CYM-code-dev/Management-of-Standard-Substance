@@ -4688,6 +4688,18 @@ def lims_export_bbcd_docx():
     import io, copy
 
     p = request.get_json()
+    # ponytail: 临时调试——排查"多源首点行母体标液列缺名称"，定位后删除
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '_export_payload_debug.log'), 'a', encoding='utf-8') as _dbg:
+            _dbg.write(json.dumps({
+                't': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                'code': p.get('solution_code'),
+                'merged': p.get('is_merged_export', False),
+                'rows': [{'di': r.get('dilutionIdx'), 'name': r.get('originalName'), 'comp': r.get('componentName')}
+                         for r in p.get('detail_list', [])],
+            }, ensure_ascii=False) + '\n')
+    except Exception:
+        pass
     solution_name   = p.get('solution_name', '')
     solution_code   = p.get('solution_code', '')
     configure_date  = p.get('configure_date', datetime.date.today().strftime('%Y-%m-%d'))
